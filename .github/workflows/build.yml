@@ -19,7 +19,7 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
           test "$(uname -m)" = arm64
-          brew install lld llvm
+          brew install lld llvm meson ninja pkgconf glib pixman libslirp dtc molten-vk vulkan-headers libepoxy
           make test app
           codesign --verify --deep --strict build/Macmony.app
           if unzip -Z1 build/Macmony-arm64.zip | grep -E '/devices/|\.img$|/recovery/'; then exit 1; fi

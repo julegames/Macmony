@@ -9,7 +9,7 @@ Apple Silicon 上的 HarmonyOS 启动实验。macOS 启动器使用 SwiftUI，�
 - 运行目录在 `~/Library/Application Support/Macmony`。每台设备单独保留下载和分区。应用通过 HTTPS 从华为下载更新包，支持断点续传。提取时核对分区表内的 SHA-256，不验证发行者签名。请只使用已获授权且来源可信的固件。
 - 首次启动从 [iDroidmony v0.1.1 发布页](https://github.com/ZONGRUICHD-Rd/iDroidmony/releases/tag/v0.1.1) 获取约 81 MB 的包。校验包哈希后只提取 kernel、guest.erofs 和 data.sparse。每次启动重新核对三个文件的哈希。Macmony 不运行上游 iOS 应用。内核和固件均不在分发包里。
 - `harmony_guest.py` 调用 QEMU 和 Hypervisor.framework。system、vendor、chip_prod、sys_prod、cust 和驱动盘只读，用户数据写入每台设备自己的 `compat-data.img`。它是标称 64 GiB 的稀疏文件，实际占用随写入增长。旧实验的 userdata.img 会保留。虚拟机默认离线，设置中可为具体设备开启用户态 NAT，重启后生效。没有共享 Mac 目录或转发入站端口。
-- 每次开机从 App 的客体启动程序创建临时 initramfs。上游软件渲染器和 virtio-gpu 负责图形，App 的本地 RFB 客户端接收实际画面。手机默认双核，流畅模式为 480×1080，关闭后为 720×1620。电脑 1440×960，默认四核。输入和关机经私有 virtio 串口发送。电脑在画面取得焦点时转发键盘，失焦会松开按键。鼠标模拟单指触摸。音频输出尚未接入。
+- 每次开机从 App 的客体启动程序创建临时 initramfs。上游软件渲染器和 virtio-gpu 负责图形，App 经共享内存接收实际画面，恢复模式和 Homebrew 的 QEMU 使用本地 RFB 客户端。手机默认双核，流畅模式为 480×1080，关闭后为 720×1620。电脑 1440×960，默认四核。输入和关机经私有 virtio 串口发送。电脑在画面取得焦点时转发键盘，失焦会松开按键。鼠标模拟单指触摸。音频输出尚未接入。
 - 首次启动时请等安装系统应用完成。日志在 `devices/phone/harmony.log` 或 `devices/pc/harmony.log`。启动标志、运行事件和首次设置是不同的检查点。测试需确认实际能点击切换页面。账号、条款和激活由用户自己处理。
 - 「恢复工具」是单独的调试入口。「在线准备」只提取恢复环境。「打开 Shell」每次执行一条命令，例如 `echo $((6*7))`。「启动系统恢复」才需要另备 dtc 和 `kernel/Image`，使用 recovery.log。
 
@@ -24,6 +24,28 @@ open build/Macmony.app
 ```
 
 分发包位于 `build/Macmony-arm64.zip`。本地使用临时签名，未做 Developer ID 签名或 Apple 公证。GitHub Actions 尝试构建开发包，不会自动发布 Release。发布前请检查所有依赖的许可、对应源码及分发条件。
+
+### GPU 加速
+
+客体里的 Mesa Venus 驱动把 Vulkan 命令经 virtio-gpu 送到 QEMU 进程内的 virglrenderer，再由 MoltenVK 转成 Metal。画面合成仍走原来的二维通道，由客体的 CPU 完成。
+
+- `vm/gpu/build.sh` 构建 `build/gpu`，约一分钟，源码未变时跳过。先执行 `brew install meson ninja pkgconf glib pixman libslirp dtc molten-vk vulkan-headers libepoxy`。QEMU 11.2.0 核对 SHA-256，utmapp/virglrenderer 固定提交。
+- `qemu.patch` 新增 `virtio-gpu-venus-pci` 设备。QEMU 自带的 Venus 需要 OpenGL 显示后端，macOS 上没有，这个设备不需要。
+- `virglrenderer.patch` 让客体分配的共享图片可以直接作为 Vulkan 内存使用，修正鸿蒙着色器中值为 0 的 ArrayStride，并优先加载应用内的 MoltenVK。
+- `probe.c` 在每次启动前检查 GPU，输出线性图片的行对齐，经 `drmy.rows` 传给客体。客体据此安装 `venus.so`。检查失败或 QEMU 无法启动时改用软件渲染，原因写在应用日志中。
+- 内核参数 `tlb_keeps` 必须保留。客体内核默认假设切换 ASID 会清空 TLB，这只适用于 QEMU 的软件 CPU，不适用于 HVF。
+- 打包的动态库来自构建机的 Homebrew，最低系统版本与构建机一致。更旧的 macOS 会自动改用软件渲染。发布请在希望支持的最低系统上构建。
+- `MACMONY_GPU=0` 可在命令行关闭加速。
+
+### 电脑黑屏的原因
+
+兼容层的 Binder 会先发完一条消息里的所有文件句柄，接收方才能开始读取，而 Linux 默认每个数据报 socket 只排队 10 个。电脑桌面图层多，一次回复的 fence 超过 10 个时双方互相等待，画面一直是黑的。启动参数 `sysctl.net.unix.max_dgram_qlen=2400` 解决这个问题，软件渲染也需要它。`tlb_keeps` 告诉客体内核 TLB 不会在切换 ASID 时清空，HVF 下两种渲染方式都要设置。
+
+### 120 Hz 显示
+
+QEMU 的 VNC 每 30 毫秒才刷新一次，并且每发送一小段就移动整幅剩余画面，实测只有约 31 帧。内置 QEMU 增加了 `shm-display` 设备（`qemu.patch` 中的 `ui/shm-display.c`）：客体更新画面后立即把变化的行写入共享内存，经本地 socket 通知应用。`App/Screen.swift` 把画面转成 IOSurface 直接交给图层，不再为每帧重建界面。
+
+应用把 Mac 屏幕的刷新率（60 至 120）经 `MACMONY_HZ` 和 `drmy.hz` 传给客体。软件渲染固定为 60 Hz。鸿蒙电脑默认把大部分界面限制在 60 Hz，所以加速时把系统自带的「120」刷新率模式设为默认值（`persist.rosen.sethgmrefreshratemode.enabled=2`）。恢复模式和 Homebrew 的 QEMU 仍使用 VNC。
 
 ### 首次设置的重启测试
 

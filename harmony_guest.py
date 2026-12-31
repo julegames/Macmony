@@ -9,6 +9,7 @@ import gzip
 import hashlib
 import os
 from pathlib import Path
+import re
 import signal
 import shutil
 import socket
@@ -134,23 +135,78 @@ def display_for(device):
     return DISPLAY[device]
 
 
-def command(base, runtime, work, memory, cores, online=False):
+def find_qemu(assets):
+    """The bundled QEMU, or None when this Mac cannot run it."""
+    qemu=Path(assets)/'gpu/bin/qemu-system-aarch64'
+    try:
+        subprocess.run([qemu,'--version'],capture_output=True,timeout=20,check=True)
+    except (OSError,subprocess.SubprocessError):
+        return None
+    return qemu
+
+
+def find_gpu(qemu):
+    """The GPU's row alignment, or None to draw in software.
+
+    See vm/gpu/probe.c. Anything unexpected means drawing in software.
+    """
+    if os.getenv('MACMONY_GPU','1')=='0':
+        return None
+    try:
+        if not qemu:raise OSError('QEMU')
+        root=qemu.parent.parent
+        found=subprocess.run([root/'bin/probe',root/'lib/libMoltenVK.dylib'],
+                             capture_output=True,text=True,timeout=20,check=True).stdout.splitlines()
+        name,rows=found
+        if not re.fullmatch(r'[0-9]{1,4}(,[0-9]{1,4}){4}',rows):
+            raise ValueError(rows)
+    except (OSError,ValueError,subprocess.SubprocessError) as exc:
+        print('GPU 加速不可用，改用软件渲染：',exc,flush=True)
+        return None
+    print('GPU 加速 · '+name,flush=True)
+    return rows
+
+
+def refresh_rate(gpu):
+    """The Mac screen's, up to 120 Hz. Software rendering cannot keep up."""
+    value=os.getenv('MACMONY_HZ','60')
+    return max(60,min(120,int(value))) if gpu and value.isdecimal() else 60
+
+
+def command(base, runtime, work, memory, cores, online=False, bundled=None, gpu=None):
     width,height,dpi=display_for(base.name)
     if memory not in (3072,4096,6144,8192) or cores not in (2,4,6,8):
         raise ValueError('虚拟机配置错误')
     zone=Path('/etc/localtime').resolve().as_posix().partition('/zoneinfo/')[2]
     if not zone or not all(ch.isalnum() or ch in '/_+.-' for ch in zone):
         zone='UTC'
-    settings={'w':width,'h':height,'dpi':dpi,'hz':60,'apps':'all','glass':0,
+    settings={'w':width,'h':height,'dpi':dpi,'hz':refresh_rate(gpu),'apps':'all','glass':0,
               'device.model':'HBN-AL10' if base.name=='phone' else 'HAD-W24',
               'battery':100,'charging':4,'slow':1,'anim':0,'zone':zone}
-    # Avoid stalls in the default software Vulkan buffer queue.
-    settings['para']='persist.rosen.disableddgr.enabled=1'
-    args=['qemu-system-aarch64','-no-user-config','-nodefaults','-no-reboot',
+    qemu=[bundled,'-L',bundled.parent.parent/'share/qemu'] if bundled else ['qemu-system-aarch64']
+    card=f'virtio-gpu-pci,xres={width},yres={height}'
+    if gpu:
+        # The guest installs its Venus driver when it is told the row alignment.
+        settings.update(rows=gpu,glass=1,anim=1)
+        card=f'virtio-gpu-venus-pci,xres={width},yres={height},hostmem=4G'
+        if base.name=='pc' and settings['hz']>60:
+            # HarmonyOS keeps most of the desktop at 60 to save power. This is
+            # its own choice "120" in the display settings, as the default.
+            settings['para']='persist.rosen.sethgmrefreshratemode.enabled=2'
+    else:
+        # Avoid stalls in the default software Vulkan buffer queue.
+        settings['para']='persist.rosen.disableddgr.enabled=1'
+    args=[*qemu,'-no-user-config','-nodefaults','-no-reboot',
           '-machine','virt,accel=hvf,gic-version=3','-cpu','host','-m',str(memory),
           '-smp',str(cores),'-kernel',runtime/'kernel','-initrd',work/'initrd',
           '-serial','stdio','-display','none','-monitor','none','-vnc',f'unix:{work}/display.sock',
-          '-append','console=ttyAMA0 panic=-1 loglevel=6 '+' '.join(
+          # The guest's kernel otherwise expects a TLB that empties on every ASID
+          # change, as QEMU's own CPU has it. A real CPU keeps its entries, and
+          # programs crash on the stale ones.
+          # The compatibility layer sends all files of a Binder message before
+          # the receiver may read any. With room for only 10, the default, the
+          # desktop's many layers block both sides and the screen stays black.
+          '-append','console=ttyAMA0 panic=-1 loglevel=6 tlb_keeps sysctl.net.unix.max_dgram_qlen=2400 '+' '.join(
               f'drmy.{k}={v}' for k,v in settings.items())]
     disks={n:base/(n+'.img') for n in DISKS}
     disks['guest']=runtime/'guest.erofs'
@@ -160,8 +216,11 @@ def command(base, runtime, work, memory, cores, online=False):
         mode='discard=unmap,cache=writeback' if name=='data' else 'readonly=on'
         spec=f'if=none,format=raw,id={name},{mode},file='+str(path).replace(',',',,')
         args.extend(['-drive',spec,'-device',f'virtio-blk-pci,drive={name},serial={name}'])
-    args.extend(['-device',f'virtio-gpu-pci,xres={width},yres={height}',
-                 '-netdev','user,id=nic,restrict='+('off' if online else 'on'),'-device','virtio-net-pci,netdev=nic,romfile=',
+    args.extend(['-device',card])
+    if bundled:
+        # Homebrew's QEMU has only VNC, at 30 frames a second.
+        args.extend(['-device',f'shm-display,path={work}/frames'])
+    args.extend(['-netdev','user,id=nic,restrict='+('off' if online else 'on'),'-device','virtio-net-pci,netdev=nic,romfile=',
                  '-device','virtio-rng-pci','-device','virtio-serial-pci'])
     for name,backend in [('ctl',f'socket,path={work}/ctl,server=on,wait=off'),('snd','null')]:
         args.extend(['-chardev',f'{backend},id={name}','-device',
@@ -211,7 +270,7 @@ def gesture(line,width,height):
     elif len(parts)==6 and parts[0]=='drag':
         a,b,x,y,t=map(int,parts[1:])
         duration=min(.8,max(.1,t/1000))
-        n=max(4,round(duration*50))
+        n=max(4,round(duration*120))
     else:return
     if min(a,b,x,y)<0 or max(a,b,x,y)>32767:return
     for i in range(n+1):
@@ -225,7 +284,8 @@ def session(base,runtime,assets,*,test_monitor=False):
     base=Path(base).resolve()
     runtime=Path(runtime).resolve()
     os.environ['PATH']='/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'
-    if not shutil.which('qemu-system-aarch64'):
+    bundled=find_qemu(assets)
+    if not bundled and not shutil.which('qemu-system-aarch64'):
         raise RuntimeError('未找到 QEMU，请先安装 Homebrew 的 qemu 软件包')
     width,height,_=display_for(base.name)
     ram=int(os.getenv('MACMONY_RAM','4096'))
@@ -238,25 +298,34 @@ def session(base,runtime,assets,*,test_monitor=False):
         make_disk(runtime/'data.sparse',base/'compat-data.img')
         work=Path(tmp)
         (work/'initrd').write_bytes(initrd(assets,base.name))
-        args=command(base,runtime,work,ram,cores,os.getenv('MACMONY_NETWORK')=='1')
-        if test_monitor:
-            args.extend(['-qmp',f'unix:{work}/monitor,server=on,wait=off'])
-            print('Diagnostic directory',tmp,flush=True)
+        gpu=find_gpu(bundled)
+        if test_monitor:print('Diagnostic directory',tmp,flush=True)
         print('正在启动 HarmonyOS · 兼容运行时',flush=True)
         with (base/'harmony.log').open('wb') as log:
-            vm=subprocess.Popen(args,start_new_session=True,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
+            def start():
+                args=command(base,runtime,work,ram,cores,os.getenv('MACMONY_NETWORK')=='1',bundled,gpu)
+                if test_monitor:args.extend(['-qmp',f'unix:{work}/monitor,server=on,wait=off'])
+                return subprocess.Popen(args,start_new_session=True,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
+            vm=start()
             stopping=threading.Event()
             previous=signal.signal(signal.SIGTERM,lambda *_:stopping.set())
             try:
                 for _ in range(200):
+                    if gpu and vm.poll() is not None and not stopping.is_set():
+                        print('GPU 加速启动失败，改用软件渲染',flush=True)
+                        gpu=None
+                        for name in ('ctl','display.sock','frames','monitor'):(work/name).unlink(missing_ok=True)
+                        vm=start()
                     if vm.poll() is not None or stopping.is_set():break
-                    if (work/'ctl').exists() and (work/'display.sock').exists():break
+                    if all((work/n).exists() for n in ('ctl','display.sock',*(['frames'] if bundled else []))):break
                     time.sleep(.05)
                 if stopping.is_set():return 0
                 if vm.poll() is not None or not (work/'ctl').exists():
                     raise RuntimeError('虚拟机启动失败，请检查设备目录下的 harmony.log')
                 with socket.socket(socket.AF_UNIX) as channel:
                     channel.connect(str(work/'ctl'))
+                    # The app connects to the first one it is told about.
+                    if bundled:print('@frames '+str(work/'frames'),flush=True)
                     print('@screen '+str(work/'display.sock'),flush=True)
                     def send(data):
                         channel.sendall((data+'\n').encode())

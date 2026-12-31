@@ -354,6 +354,82 @@ class DownloadQueueTests(unittest.TestCase):
             self.assertEqual(w*9,h*4)
 
 
+class GPUTests(unittest.TestCase):
+    def fake(self,root,probe,qemu='exit 0'):
+        for name,body in (('probe',probe),('qemu-system-aarch64',qemu)):
+            path=root/'gpu/bin'/name
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_text('#!/bin/sh\n'+body+'\n')
+            path.chmod(0o755)
+
+    def test_probe_and_fallback(self):
+        import os,tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from harmony_guest import find_gpu,find_qemu
+        good='echo Apple; echo 16,16,16,64,64'
+        with tempfile.TemporaryDirectory() as d,patch('builtins.print'):
+            root=Path(d)
+            self.assertIsNone(find_qemu(root))
+            self.assertIsNone(find_gpu(None))
+            self.fake(root,good)
+            qemu=find_qemu(root)
+            self.assertEqual(qemu,root/'gpu/bin/qemu-system-aarch64')
+            self.assertEqual(find_gpu(qemu),'16,16,16,64,64')
+            with patch.dict(os.environ,{'MACMONY_GPU':'0'}):self.assertIsNone(find_gpu(qemu))
+            for bad in ('exit 1','echo Apple','echo Apple; echo "1 init=/bin/sh"','echo Apple; echo 1,2,3,4','echo a; echo b; echo c'):
+                self.fake(root,bad)
+                self.assertIsNone(find_gpu(qemu),bad)
+            self.fake(root,good,'exit 1')
+            self.assertIsNone(find_qemu(root))
+
+    def test_refresh_rate(self):
+        import os
+        from unittest.mock import patch
+        from harmony_guest import refresh_rate
+        for value,rate in (('120',120),('60',60),('144',120),('30',60),('-1',60),('fast',60),('',60)):
+            with patch.dict(os.environ,{'MACMONY_HZ':value}):
+                self.assertEqual(refresh_rate('16,16,16,16,16'),rate)
+                self.assertEqual(refresh_rate(None),60)
+
+    def test_command(self):
+        import os,tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from harmony_guest import command,DISKS
+        qemu=Path('/x/gpu/bin/qemu-system-aarch64')
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,{'MACMONY_HZ':'120'}):
+            base=Path(d)/'phone'
+            base.mkdir()
+            for name in [n+'.img' for n in DISKS]+['compat-data.img','guest.erofs']:(base/name).touch()
+            def boot(*how):
+                args=[str(a) for a in command(base,base,base,4096,2,False,*how)]
+                return args,args[args.index('-append')+1].split()
+            def has(args,start):return any(a.startswith(start) for a in args)
+            args,kernel=boot()
+            self.assertEqual(args[0],'qemu-system-aarch64')
+            self.assertTrue(has(args,'virtio-gpu-pci,'))
+            self.assertFalse(has(args,'shm-display'))
+            self.assertIn('drmy.anim=0',kernel)
+            self.assertIn('drmy.hz=60',kernel)
+            self.assertFalse(has(kernel,'drmy.rows'))
+            self.assertIn('tlb_keeps',kernel)
+            self.assertIn('sysctl.net.unix.max_dgram_qlen=2400',kernel)
+            args,kernel=boot(qemu)
+            self.assertEqual(args[:3],[str(qemu),'-L','/x/gpu/share/qemu'])
+            self.assertTrue(has(args,'virtio-gpu-pci,') and has(args,'shm-display,path='))
+            args,kernel=boot(qemu,'16,16,16,16,16')
+            self.assertTrue(has(args,'virtio-gpu-venus-pci,') and has(args,'shm-display,path='))
+            for word in ('drmy.rows=16,16,16,16,16','drmy.anim=1','drmy.hz=120','tlb_keeps'):self.assertIn(word,kernel)
+            self.assertFalse(any('disableddgr' in k for k in kernel))
+            self.assertFalse(any('sethgmrefreshratemode' in k for k in kernel))
+            pc=Path(d)/'pc'
+            pc.mkdir()
+            for f in base.iterdir():(pc/f.name).touch()
+            args=[str(a) for a in command(pc,base,base,4096,2,False,qemu,'16,16,16,16,16')]
+            self.assertIn('drmy.para=persist.rosen.sethgmrefreshratemode.enabled=2',args[args.index('-append')+1].split())
+
+
 class DesktopModeTests(unittest.TestCase):
     def test_desktop_geometry(self):
         from harmony_guest import desktop_mode, DISPLAY

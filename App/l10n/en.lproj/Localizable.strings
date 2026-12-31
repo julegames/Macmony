@@ -8,6 +8,7 @@
 "均衡 · 最高 1600 × 1000" = "Balanced · up to 1600 × 1000";
 "高清 · 最高 2560 × 1600" = "Sharp · up to 2560 × 1600";
 "流畅模式（480 × 1080）" = "Smooth mode (480 × 1080)";
+"GPU 加速" = "GPU acceleration";
 "允许 HarmonyOS 通过 Mac 联网" = "Allow HarmonyOS to use the Mac's network";
 "本次启动允许联网。" = "Network access is allowed for this session.";
 "本次启动处于离线模式，无法连接激活服务。" = "This session is offline; activation services cannot be reached.";

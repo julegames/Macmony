@@ -27,6 +27,7 @@ final class Session: ObservableObject {
         quality=prefs.string(forKey:device+".quality") ?? "balanced"
         lite=prefs.object(forKey:device+".lite") as? Bool ?? true
         network=prefs.bool(forKey:device+".network")
+        gpu=prefs.object(forKey:device+".gpu") as? Bool ?? true
         cpus=prefs.integer(forKey:device+".cpus")
         memory=prefs.integer(forKey:device+".memory")
         if ![2,4,6,8].contains(cpus){ cpus=Self.defaultCores(for:device) }
@@ -38,6 +39,7 @@ final class Session: ObservableObject {
     @Published var desktopReady=false
     @Published var lite=true
     @Published var network=false
+    @Published var gpu=true
     @Published private(set) var sessionNetwork=false
     @Published var cpus=2
     @Published var memory=4096
@@ -47,7 +49,9 @@ final class Session: ObservableObject {
     private var findingBack=false
     private var controlPipe:Pipe?
     var acceptsInput:Bool { controlsReady && (action != "preview" || guestKeys) }
-    func saveSettings(_ cpu:Int,_ ram:Int,_ online:Bool,_ low:Bool,_ mode:String) {
+    func saveSettings(_ cpu:Int,_ ram:Int,_ online:Bool,_ low:Bool,_ mode:String,_ accelerated:Bool) {
+        gpu=accelerated
+        UserDefaults.standard.set(accelerated,forKey:device+".gpu")
         quality=mode
         UserDefaults.standard.set(mode,forKey:device+".quality")
         lite=low
@@ -105,7 +109,14 @@ final class Session: ObservableObject {
             }
         }
     }
-    @Published var screen:CGImage?
+    let feed=ScreenFeed()
+    @Published private(set) var screenSize:CGSize?
+    // Kept for finding the back button in recovery.
+    private var screen:CGImage?
+    private func show(_ picture:Any?,_ size:CGSize?) {
+        feed.show(picture)
+        if screenSize != size {screenSize=size}
+    }
     @Published var displaying=false
     private var displayStarted:Date?
     private var waitingForFrame:Bool {
@@ -139,7 +150,7 @@ final class Session: ObservableObject {
         send("drag \(coord(from)) \(coord(to)) \(Int(duration*1000))")
     }
     private func connectDisplay(_ path:String, task:Process) {
-        guard !displaying, path.hasPrefix("/tmp/macmony-"), path.hasSuffix("/display.sock"),
+        guard !displaying, path.hasPrefix("/tmp/macmony-"), path.hasSuffix("/display.sock") || path.hasSuffix("/frames"),
               !path.contains("..") else {return}
         displaying=true
         displayStarted=Date()
@@ -155,11 +166,10 @@ final class Session: ObservableObject {
         let normal=action != "preview"
         DispatchQueue.global(qos:.userInitiated).async {
             do {
-                let connection=try LocalDisplay(path:path,harmonyScanout:normal)
                 // Only one frame may wait on the UI. QEMU coalesces dirty regions
                 // until the next incremental request, including the final frame.
                 let available=DispatchSemaphore(value:1)
-                try connection.receive { image,visible in
+                func deliver(_ picture:Any,_ size:CGSize,_ visible:Bool) {
                     available.wait()
                     DispatchQueue.main.async {
                         defer {available.signal()}
@@ -169,7 +179,15 @@ final class Session: ObservableObject {
                             if self.action != "preview" {self.status=L("已收到系统画面")}
                         }
                         self.trackScreen(visible,task:task)
-                        self.screen=image
+                        self.show(picture,size)
+                    }
+                }
+                if path.hasSuffix("/frames") {
+                    try SharedDisplay(path:path).receive { deliver($0,CGSize(width:$0.width,height:$0.height),$1) }
+                } else {
+                    try LocalDisplay(path:path,harmonyScanout:normal).receive { image,visible in
+                        if !normal {DispatchQueue.main.async {self.screen=image}}
+                        deliver(image,CGSize(width:image.width,height:image.height),visible)
                     }
                 }
             } catch {
@@ -278,6 +296,8 @@ final class Session: ObservableObject {
         environment["MACMONY_QUALITY"]=quality
         sessionNetwork = network && ["install","boot"].contains(mode)
         environment["MACMONY_LITE"]=lite && !pc ? "1":"0"
+        environment["MACMONY_GPU"]=gpu ? "1":"0"
+        environment["MACMONY_HZ"]=String(((NSApp.mainWindow ?? NSApp.keyWindow)?.screen ?? NSScreen.main)?.maximumFramesPerSecond ?? 60)
         environment["MACMONY_NETWORK"]=sessionNetwork ? "1":"0"
         if pc, let screen = (NSApp.mainWindow ?? NSApp.keyWindow)?.screen ?? NSScreen.main {
             let size=screen.frame.size
@@ -315,6 +335,8 @@ final class Session: ObservableObject {
                             self.progress=n/total
                             self.rate = parts.count>3 ? Double(parts[3]) ?? -1 : -1
                             self.status=String(format:L("正在下载   %.2f / %.2f GB"),n/1e9,total/1e9)
+                        } else if line.hasPrefix("@frames ") {
+                            self.connectDisplay(String(line.dropFirst(8)),task:task)
                         } else if line.hasPrefix("@screen ") {
                             self.connectDisplay(String(line.dropFirst(8)),task:task)
                         } else if line.hasPrefix("@guest ") {
@@ -390,6 +412,7 @@ final class Session: ObservableObject {
                 self.guestKeys=false
                 self.displaying=false
                 self.screen=nil
+                self.show(nil,nil)
                 self.process=nil
                 self.action=""
                 self.progress=nil

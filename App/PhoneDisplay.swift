@@ -5,29 +5,34 @@ import Darwin
 // Local RFB client for QEMU. Only raw rectangles are negotiated. No TCP listener.
 enum ScreenError:Error { case disconnected, protocolMismatch }
 
+func openLocalSocket(_ path:String) throws -> Int32 {
+    let fd = socket(AF_UNIX,SOCK_STREAM,0)
+    guard fd>=0 else { throw ScreenError.disconnected }
+    var addr=sockaddr_un()
+    addr.sun_family=sa_family_t(AF_UNIX)
+    addr.sun_len=UInt8(MemoryLayout<sockaddr_un>.size)
+    let bytes=path.utf8CString
+    guard bytes.count<=MemoryLayout.size(ofValue:addr.sun_path) else {
+        Darwin.close(fd);throw ScreenError.protocolMismatch
+    }
+    withUnsafeMutableBytes(of:&addr.sun_path) { raw in raw.copyBytes(from:bytes.map{UInt8(bitPattern:$0)}) }
+    var flag:Int32=1
+    setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&flag,socklen_t(MemoryLayout.size(ofValue:flag)))
+    let connected=withUnsafePointer(to:&addr) { ptr in
+        ptr.withMemoryRebound(to:sockaddr.self,capacity:1) {
+            Darwin.connect(fd,$0,socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    if connected != 0 { Darwin.close(fd);throw ScreenError.disconnected }
+    return fd
+}
+
 final class LocalDisplay {
     private let fd:Int32
     private let harmonyScanout:Bool
     init(path:String,harmonyScanout:Bool=true) throws {
         self.harmonyScanout=harmonyScanout
-        fd = socket(AF_UNIX,SOCK_STREAM,0)
-        guard fd>=0 else { throw ScreenError.disconnected }
-        var addr=sockaddr_un()
-        addr.sun_family=sa_family_t(AF_UNIX)
-        addr.sun_len=UInt8(MemoryLayout<sockaddr_un>.size)
-        let bytes=path.utf8CString
-        guard bytes.count<=MemoryLayout.size(ofValue:addr.sun_path) else {
-            Darwin.close(fd);throw ScreenError.protocolMismatch
-        }
-        withUnsafeMutableBytes(of:&addr.sun_path) { raw in raw.copyBytes(from:bytes.map{UInt8(bitPattern:$0)}) }
-        var flag:Int32=1
-        setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&flag,socklen_t(MemoryLayout.size(ofValue:flag)))
-        let connected=withUnsafePointer(to:&addr) { ptr in
-            ptr.withMemoryRebound(to:sockaddr.self,capacity:1) {
-                Darwin.connect(fd,$0,socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        if connected != 0 { Darwin.close(fd);throw ScreenError.disconnected }
+        fd=try openLocalSocket(path)
     }
     deinit { Darwin.close(fd) }
     func read(_ n:Int) throws -> [UInt8] {
@@ -136,8 +141,8 @@ struct PhoneDisplay: View {
                 ZStack {
                     ZStack {
                         Color.black
-                        if let image=session.screen {
-                            Image(decorative:image,scale:1).resizable().interpolation(.high).scaledToFit()
+                        if let size=session.screenSize {
+                            ScreenView(feed:session.feed).aspectRatio(size,contentMode:.fit)
                         }
                     }.frame(width:layout.display.width,height:layout.display.height)
                      .clipShape(RoundedRectangle(cornerRadius:layout.radius,style:.circular))
@@ -187,16 +192,14 @@ struct ComputerDisplay: View {
     let full:Bool
     private var panel:some View {
         GeometryReader { geo in
-            let w=CGFloat(session.screen?.width ?? 1440)
-            let h=CGFloat(session.screen?.height ?? 960)
+            let w=CGFloat(session.screenSize?.width ?? 1440)
+            let h=CGFloat(session.screenSize?.height ?? 960)
             let scale=min(geo.size.width/w,geo.size.height/h)
             // Absorb mode rounding and small differences in the Mac safe area.
             let fill=full && abs(geo.size.width*h/(max(1,geo.size.height)*w)-1)<0.01
             ZStack {
                 Color.black
-                if let image=session.screen {
-                    Image(decorative:image,scale:1).resizable().interpolation(.high)
-                }
+                if session.screenSize != nil { ScreenView(feed:session.feed) }
                 DesktopPanel(session:session)
                 if session.waitingForDisplay {
                     VStack(spacing:14) {

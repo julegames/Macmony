@@ -8,12 +8,14 @@ struct VMSettings: View {
     @State private var quality:String
     @State private var lite:Bool
     @State private var network:Bool
+    @State private var gpu:Bool
     init(session:Session){
         self.session=session
         _cores=State(initialValue:session.cpus)
         _quality=State(initialValue:session.quality)
         _lite=State(initialValue:session.lite)
         _network=State(initialValue:session.network)
+        _gpu=State(initialValue:session.gpu)
         _ram=State(initialValue:session.memory)
     }
     var body:some View {
@@ -35,6 +37,7 @@ struct VMSettings: View {
                     }
                 }
                 if !session.pc { Toggle("流畅模式（480 × 1080）",isOn:$lite) }
+                Toggle("GPU 加速",isOn:$gpu)
                 Toggle("允许 HarmonyOS 通过 Mac 联网",isOn:$network)
             }
             if session.displaying && session.action != "preview" {
@@ -44,10 +47,10 @@ struct VMSettings: View {
             Text("设置仅适用于这台虚拟机，停止后再次启动生效。").font(.callout).foregroundStyle(.secondary)
             Divider()
             HStack {
-                Button("恢复默认"){cores=Session.defaultCores(for:session.device);ram=4096;network=false;lite=true;quality="balanced"}
+                Button("恢复默认"){cores=Session.defaultCores(for:session.device);ram=4096;network=false;lite=true;quality="balanced";gpu=true}
                 Spacer()
                 Button("取消"){dismiss()}.keyboardShortcut(.cancelAction)
-                Button("保存"){session.saveSettings(cores,ram,network,lite,quality);dismiss()}.keyboardShortcut(.defaultAction)
+                Button("保存"){session.saveSettings(cores,ram,network,lite,quality,gpu);dismiss()}.keyboardShortcut(.defaultAction)
             }
         }.padding(24).frame(width:410)
     }

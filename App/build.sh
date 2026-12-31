@@ -4,7 +4,7 @@ out=$(mktemp -d build/package.XXXXXX)
 app="$out/Macmony.app"
 res="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$res" build/art
-swiftc -O -target arm64-apple-macos13.0 App/Macmony.swift App/Keys.swift App/PhoneLayout.swift App/PhoneDisplay.swift App/Controls.swift -o "$app/Contents/MacOS/Macmony"
+swiftc -O -target arm64-apple-macos13.0 App/Macmony.swift App/Keys.swift App/PhoneLayout.swift App/PhoneDisplay.swift App/Screen.swift App/Controls.swift -o "$app/Contents/MacOS/Macmony"
 if xcrun actool App/Macmony.icon --compile build/art --platform macosx --minimum-deployment-target 13.0 --app-icon Macmony --output-partial-info-plist build/art.plist --target-device mac --output-format human-readable-text && test -f build/art/Assets.car; then
     cp build/art/Assets.car build/art/Macmony.icns "$res/"
 else
@@ -14,6 +14,8 @@ cp App/Devices/*.png "$res/"
 cp -R App/l10n/*.lproj "$res/"
 cp App/Info.plist "$app/Contents/"
 sh vm/build.sh
+sh vm/gpu/build.sh
+ditto build/gpu "$res/gpu"
 export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
 python3 vm/guest/deps.py
 mkdir -p "$res/guest"
@@ -26,6 +28,7 @@ src=${DROIDMONY_SRC:-build/Droidmony}
 mkdir -p "$res/Source"
 git -C "$src" archive HEAD runtime native/image.cc LICENSE | tar -xf - -C "$res/Source"
 cp build-reference.sh "$res/Source/"
+cp -R vm/gpu "$res/Source/gpu"
 cp build/ref/unicorn/main.cc "$res/Source/main-unicorn.cc"
 mkdir -p "$res/Notices"
 cp notices/* "$res/Notices/"

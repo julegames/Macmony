@@ -1,0 +1,1018 @@
+diff -ruN a/hw/display/meson.build b/hw/display/meson.build
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -78,6 +78,8 @@
+     virtio_gpu_ss.add(files('virtio-gpu-udmabuf-stubs.c'))
+   endif
+   virtio_gpu_ss.add(when: 'CONFIG_VHOST_USER_GPU', if_true: files('vhost-user-gpu.c'))
++  virtio_gpu_ss.add(when: ['CONFIG_VIRTIO_GPU', virgl],
++                    if_true: [files('virtio-gpu-venus.c'), pixman, virgl])
+   hw_display_modules += {'virtio-gpu': virtio_gpu_ss}
+ 
+   if virgl.found() and opengl.found()
+@@ -101,6 +103,8 @@
+                         if_true: [files('virtio-gpu-pci.c'), pixman])
+   virtio_gpu_pci_ss.add(when: ['CONFIG_VHOST_USER_GPU', 'CONFIG_VIRTIO_PCI'],
+                         if_true: files('vhost-user-gpu-pci.c'))
++  virtio_gpu_pci_ss.add(when: ['CONFIG_VIRTIO_GPU', 'CONFIG_VIRTIO_PCI', virgl],
++                        if_true: [files('virtio-gpu-pci-venus.c'), pixman])
+   hw_display_modules += {'virtio-gpu-pci': virtio_gpu_pci_ss}
+ 
+   if virgl.found() and opengl.found()
+diff -ruN a/hw/display/virtio-gpu-pci-venus.c b/hw/display/virtio-gpu-pci-venus.c
+--- a/hw/display/virtio-gpu-pci-venus.c
++++ b/hw/display/virtio-gpu-pci-venus.c
+@@ -0,0 +1,45 @@
++/*
++ * PCI version of virtio-gpu with Vulkan, for hosts without OpenGL
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/pci/pci.h"
++#include "hw/virtio/virtio-gpu-pci.h"
++#include "hw/virtio/virtio-gpu-venus.h"
++#include "qom/object.h"
++
++#define TYPE_VIRTIO_GPU_VENUS_PCI "virtio-gpu-venus-pci"
++OBJECT_DECLARE_SIMPLE_TYPE(VirtIOGPUVenusPCI, VIRTIO_GPU_VENUS_PCI)
++
++struct VirtIOGPUVenusPCI {
++    VirtIOGPUPCIBase parent_obj;
++
++    VirtIOGPUVenus vdev;
++};
++
++static void virtio_gpu_venus_pci_init(Object *obj)
++{
++    VirtIOGPUVenusPCI *dev = VIRTIO_GPU_VENUS_PCI(obj);
++
++    virtio_instance_init_common(obj, &dev->vdev, sizeof(dev->vdev),
++                                TYPE_VIRTIO_GPU_VENUS);
++    VIRTIO_GPU_PCI_BASE(obj)->vgpu = VIRTIO_GPU_BASE(&dev->vdev);
++}
++
++static const TypeInfo virtio_gpu_venus_pci_types[] = {
++    {
++        .name = TYPE_VIRTIO_GPU_VENUS_PCI,
++        .parent = TYPE_VIRTIO_GPU_PCI_BASE,
++        .instance_size = sizeof(VirtIOGPUVenusPCI),
++        .instance_init = virtio_gpu_venus_pci_init,
++        .interfaces = (const InterfaceInfo[]) {
++            { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++            { },
++        }
++    },
++};
++
++DEFINE_TYPES(virtio_gpu_venus_pci_types)
+diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
+--- a/hw/display/virtio-gpu-venus.c
++++ b/hw/display/virtio-gpu-venus.c
+@@ -0,0 +1,643 @@
++/*
++ * virtio-gpu with Vulkan for the guest, for hosts without OpenGL
++ *
++ * Vulkan commands go to virglrenderer's Venus renderer, which runs in this
++ * process and calls the host's Vulkan driver. Nothing here needs an OpenGL
++ * context, so it works with every display backend. Scanouts and other 2D
++ * commands take the ordinary software path of virtio-gpu.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "qemu/iov.h"
++#include "qemu/log.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "qemu/units.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/virtio/virtio.h"
++#include "hw/virtio/virtio-gpu.h"
++#include "hw/virtio/virtio-gpu-bswap.h"
++#include "hw/virtio/virtio-gpu-venus.h"
++#include "migration/vmstate.h"
++#include "system/memory.h"
++
++#include <sys/mman.h>
++#include <virglrenderer.h>
++
++#define VENUS_MAX_CONTEXTS 1024
++#define VENUS_MAX_BLOBS    65536
++
++/* A blob's pages, as seen by the guest. Owns its mapping of them. */
++#define TYPE_VENUS_MAPPING "virtio-gpu-venus-mapping"
++OBJECT_DECLARE_SIMPLE_TYPE(VenusMapping, VENUS_MAPPING)
++
++struct VenusMapping {
++    Object parent_obj;
++
++    MemoryRegion mr;
++    void *data;
++    size_t size;
++};
++
++typedef struct VenusBlob {
++    uint32_t id;
++    uint64_t size;
++    VenusMapping *mapping;
++} VenusBlob;
++
++typedef struct VenusFence {
++    uint32_t ctx_id;
++    uint32_t ring_idx;
++    uint64_t fence_id;
++    QSLIST_ENTRY(VenusFence) next;
++} VenusFence;
++
++/*
++ * The region can outlive the blob: an address space may hold on to it until
++ * the next RCU grace period. The mapping therefore goes with the last reference.
++ */
++static void venus_mapping_finalize(Object *obj)
++{
++    VenusMapping *map = VENUS_MAPPING(obj);
++
++    if (map->data) {
++        munmap(map->data, map->size);
++    }
++}
++
++static VenusBlob *venus_find_blob(VirtIOGPUVenus *v, uint32_t id)
++{
++    return g_hash_table_lookup(v->blobs, GUINT_TO_POINTER(id));
++}
++
++static bool venus_has_context(VirtIOGPUVenus *v, uint32_t id)
++{
++    return g_hash_table_contains(v->contexts, GUINT_TO_POINTER(id));
++}
++
++static void venus_unmap(VirtIOGPUVenus *v, VenusBlob *blob)
++{
++    VenusMapping *map = blob->mapping;
++
++    if (map) {
++        blob->mapping = NULL;
++        memory_region_del_subregion(&VIRTIO_GPU_BASE(v)->hostmem, &map->mr);
++        object_unparent(OBJECT(map));
++    }
++}
++
++static void venus_destroy_blob(VirtIOGPUVenus *v, VenusBlob *blob)
++{
++    venus_unmap(v, blob);
++    virgl_renderer_resource_unref(blob->id);
++    g_free(blob);
++}
++
++static void venus_cmd_ctx_create(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
++{
++    VirtIOGPUVenus *v = VIRTIO_GPU_VENUS(g);
++    struct virtio_gpu_ctx_create cc;
++    uint32_t id;
++
++    VIRTIO_GPU_FILL_CMD(cc);
++    virtio_gpu_bswap_32(&cc, offsetof(struct virtio_gpu_ctx_create, debug_name));
++    id = cmd->cmd_hdr.ctx_id;
++
++    if (!id || venus_has_context(v, id) ||
++        (cc.context_init & VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK) !=
++            VIRTIO_GPU_CAPSET_VENUS) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID;
++        return;
++    }
++    if (g_hash_table_size(v->contexts) >= VENUS_MAX_CONTEXTS) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
++        return;
++    }
++
++    cc.debug_name[sizeof(cc.debug_name) - 1] = 0;
++    if (virgl_renderer_context_create_with_flags(id, VIRTIO_GPU_CAPSET_VENUS,
++                                                 strlen(cc.debug_name),
++                                                 cc.debug_name)) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
++        return;
++    }
++    g_hash_table_add(v->contexts, GUINT_TO_POINTER(id));
++}
++
++static void venus_cmd_ctx_destroy(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
++{
++    VirtIOGPUVenus *v = VIRTIO_GPU_VENUS(g);
++    uint32_t id = cmd->cmd_hdr.ctx_id;
++
++    if (!g_hash_table_remove(v->contexts, GUINT_TO_POINTER(id))) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID;
++        return;
++    }
++    virgl_renderer_context_destroy(id);
++}
++
++static void venus_cmd_ctx_resource(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
++{
++    VirtIOGPUVenus *v = VIRTIO_GPU_VENUS(g);
++    struct virtio_gpu_ctx_resource cr;
++
++    VIRTIO_GPU_FILL_CMD(cr);
++    virtio_gpu_bswap_32(&cr, sizeof(cr));
++
++    /* Guests also attach their 2D resources, which Vulkan never sees. */
++    if (!venus_find_blob(v, cr.resource_id)) {
++        return;
++    }
++    if (!venus_has_context(v, cmd->cmd_hdr.ctx_id)) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID;
++        return;
++    }
++    if (cmd->cmd_hdr.type == VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE) {
++        virgl_renderer_ctx_attach_resource(cmd->cmd_hdr.ctx_id, cr.resource_id);
++    } else {
++        virgl_renderer_ctx_detach_resource(cmd->cmd_hdr.ctx_id, cr.resource_id);
++    }
++}
++
++static void venus_cmd_submit(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
++{
++    struct virtio_gpu_cmd_submit cs;
++    g_autofree void *buf = NULL;
++
++    VIRTIO_GPU_FILL_CMD(cs);
++    virtio_gpu_bswap_32(&cs, sizeof(cs));
++
++    if (!venus_has_context(VIRTIO_GPU_VENUS(g), cmd->cmd_hdr.ctx_id)) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID;
++        return;
++    }
++    if (cs.size > VIRTIO_GPU_MAX_CMD_SUBMIT_SIZE || cs.size % 4) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
++        return;
++    }
++    /* An empty submission only carries a fence. */
++    if (!cs.size) {
++        return;
++    }
++
++    buf = g_malloc(cs.size);
++    if (iov_to_buf(cmd->elem.out_sg, cmd->elem.out_num, sizeof(cs),
++                   buf, cs.size) != cs.size ||
++        virgl_renderer_submit_cmd(buf, cmd->cmd_hdr.ctx_id, cs.size / 4)) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
++    }
++}
++
++static void venus_cmd_get_capset_info(VirtIOGPU *g,
++                                      struct virtio_gpu_ctrl_command *cmd)
++{
++    struct virtio_gpu_get_capset_info info;
++    struct virtio_gpu_resp_capset_info resp = { 0 };
++    uint32_t version, size;
++
++    VIRTIO_GPU_FILL_CMD(info);
++    virtio_gpu_bswap_32(&info, sizeof(info));
++
++    resp.hdr.type = VIRTIO_GPU_RESP_OK_CAPSET_INFO;
++    if (info.capset_index == 0) {
++        virgl_renderer_get_cap_set(VIRTIO_GPU_CAPSET_VENUS, &version, &size);
++        resp.capset_id = cpu_to_le32(VIRTIO_GPU_CAPSET_VENUS);
++        resp.capset_max_version = cpu_to_le32(version);
++        resp.capset_max_size = cpu_to_le32(size);
++    }
++    virtio_gpu_ctrl_response(g, cmd, &resp.hdr, sizeof(resp));
++}
++
++static void venus_cmd_get_capset(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
++{
++    struct virtio_gpu_get_capset gc;
++    g_autofree struct virtio_gpu_resp_capset *resp = NULL;
++    uint32_t version, size;
++
++    VIRTIO_GPU_FILL_CMD(gc);
++    virtio_gpu_bswap_32(&gc, sizeof(gc));
++
++    virgl_renderer_get_cap_set(VIRTIO_GPU_CAPSET_VENUS, &version, &size);
++    if (gc.capset_id != VIRTIO_GPU_CAPSET_VENUS || gc.capset_version > version) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
++        return;
++    }
++    resp = g_malloc0(sizeof(*resp) + size);
++    resp->hdr.type = VIRTIO_GPU_RESP_OK_CAPSET;
++    virgl_renderer_fill_caps(gc.capset_id, gc.capset_version, resp->capset_data);
++    virtio_gpu_ctrl_response(g, cmd, &resp->hdr, sizeof(*resp) + size);
++}
++
++static void venus_cmd_create_blob(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
++{
++    VirtIOGPUVenus *v = VIRTIO_GPU_VENUS(g);
++    struct virtio_gpu_resource_create_blob cb;
++    struct virgl_renderer_resource_create_blob_args args = { 0 };
++    VenusBlob *blob;
++
++    VIRTIO_GPU_FILL_CMD(cb);
++    virtio_gpu_create_blob_bswap(&cb);
++
++    if (!cb.resource_id || venus_find_blob(v, cb.resource_id) ||
++        virtio_gpu_find_resource(g, cb.resource_id)) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
++        return;
++    }
++    /* Memory of the guest's own would have to be contiguous for Vulkan. */
++    if (cb.blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D || cb.nr_entries || !cb.size) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
++        return;
++    }
++    if (cb.size > VIRTIO_GPU_BASE(g)->conf.hostmem ||
++        g_hash_table_size(v->blobs) >= VENUS_MAX_BLOBS) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
++        return;
++    }
++
++    args.res_handle = cb.resource_id;
++    args.ctx_id = cmd->cmd_hdr.ctx_id;
++    args.blob_mem = cb.blob_mem;
++    args.blob_flags = cb.blob_flags;
++    args.blob_id = cb.blob_id;
++    args.size = cb.size;
++    if (virgl_renderer_resource_create_blob(&args)) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
++        return;
++    }
++
++    blob = g_new0(VenusBlob, 1);
++    blob->id = cb.resource_id;
++    blob->size = cb.size;
++    g_hash_table_insert(v->blobs, GUINT_TO_POINTER(blob->id), blob);
++}
++
++static void venus_cmd_map_blob(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
++{
++    VirtIOGPUVenus *v = VIRTIO_GPU_VENUS(g);
++    VirtIOGPUBase *b = VIRTIO_GPU_BASE(g);
++    const uint64_t page = qemu_real_host_page_size();
++    struct virtio_gpu_resource_map_blob mb;
++    struct virtio_gpu_resp_map_info resp = { 0 };
++    g_autofree char *name = NULL;
++    uint32_t fd_type, info;
++    VenusMapping *map;
++    VenusBlob *blob;
++    uint64_t size;
++    void *data;
++    int fd = -1;
++
++    VIRTIO_GPU_FILL_CMD(mb);
++    virtio_gpu_map_blob_bswap(&mb);
++
++    blob = venus_find_blob(v, mb.resource_id);
++    if (!blob || blob->mapping) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
++        return;
++    }
++
++    /* A hypervisor maps whole host pages, which can be larger than the guest's. */
++    size = QEMU_ALIGN_UP(blob->size, page);
++    if (!QEMU_IS_ALIGNED(mb.offset, page) || size > b->conf.hostmem ||
++        mb.offset > b->conf.hostmem - size) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "%s: blob of %" PRIu64 " bytes does not fit at 0x%" PRIx64
++                      "\n", __func__, blob->size, (uint64_t)mb.offset);
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
++        return;
++    }
++
++    if (virgl_renderer_resource_get_map_info(blob->id, &info) ||
++        virgl_renderer_resource_export_blob(blob->id, &fd_type, &fd)) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
++        return;
++    }
++    data = fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_OPAQUE ? MAP_FAILED :
++           mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (data == MAP_FAILED) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
++        return;
++    }
++
++    map = VENUS_MAPPING(object_new(TYPE_VENUS_MAPPING));
++    map->data = data;
++    map->size = size;
++    name = g_strdup_printf("venus-blob[%" PRIu32 "]", blob->id);
++    object_property_add_child(OBJECT(g), name, OBJECT(map));
++    object_unref(OBJECT(map));
++    memory_region_init_ram_ptr(&map->mr, OBJECT(map), "venus-blob", size, data);
++    memory_region_add_subregion(&b->hostmem, mb.offset, &map->mr);
++    blob->mapping = map;
++
++    resp.hdr.type = VIRTIO_GPU_RESP_OK_MAP_INFO;
++    resp.map_info = cpu_to_le32(info & VIRTIO_GPU_MAP_CACHE_MASK);
++    virtio_gpu_ctrl_response(g, cmd, &resp.hdr, sizeof(resp));
++}
++
++static void venus_cmd_unmap_blob(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
++{
++    VirtIOGPUVenus *v = VIRTIO_GPU_VENUS(g);
++    struct virtio_gpu_resource_unmap_blob ub;
++    VenusBlob *blob;
++
++    VIRTIO_GPU_FILL_CMD(ub);
++    virtio_gpu_unmap_blob_bswap(&ub);
++
++    blob = venus_find_blob(v, ub.resource_id);
++    if (!blob || !blob->mapping) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
++        return;
++    }
++    venus_unmap(v, blob);
++}
++
++/* Returns false when the resource is not one of ours. */
++static bool venus_cmd_unref(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
++{
++    VirtIOGPUVenus *v = VIRTIO_GPU_VENUS(g);
++    struct virtio_gpu_resource_unref unref;
++    VenusBlob *blob;
++
++    if (iov_to_buf(cmd->elem.out_sg, cmd->elem.out_num, 0,
++                   &unref, sizeof(unref)) != sizeof(unref)) {
++        return false;
++    }
++    virtio_gpu_bswap_32(&unref, sizeof(unref));
++
++    blob = venus_find_blob(v, unref.resource_id);
++    if (!blob) {
++        return false;
++    }
++    g_hash_table_remove(v->blobs, GUINT_TO_POINTER(blob->id));
++    venus_destroy_blob(v, blob);
++    return true;
++}
++
++/* A 2D resource must not take the number of a blob. */
++static bool venus_id_taken(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
++{
++    struct virtio_gpu_resource_create_2d c2d;
++
++    if (iov_to_buf(cmd->elem.out_sg, cmd->elem.out_num, 0,
++                   &c2d, sizeof(c2d)) != sizeof(c2d)) {
++        return false;
++    }
++    return venus_find_blob(VIRTIO_GPU_VENUS(g), le32_to_cpu(c2d.resource_id));
++}
++
++static void venus_process_cmd(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
++{
++    struct virtio_gpu_ctrl_hdr *hdr = &cmd->cmd_hdr;
++
++    VIRTIO_GPU_FILL_CMD(cmd->cmd_hdr);
++    virtio_gpu_ctrl_hdr_bswap(hdr);
++
++    switch (hdr->type) {
++    case VIRTIO_GPU_CMD_CTX_CREATE:
++        venus_cmd_ctx_create(g, cmd);
++        break;
++    case VIRTIO_GPU_CMD_CTX_DESTROY:
++        venus_cmd_ctx_destroy(g, cmd);
++        break;
++    case VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE:
++    case VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE:
++        venus_cmd_ctx_resource(g, cmd);
++        break;
++    case VIRTIO_GPU_CMD_SUBMIT_3D:
++        venus_cmd_submit(g, cmd);
++        break;
++    case VIRTIO_GPU_CMD_GET_CAPSET_INFO:
++        venus_cmd_get_capset_info(g, cmd);
++        break;
++    case VIRTIO_GPU_CMD_GET_CAPSET:
++        venus_cmd_get_capset(g, cmd);
++        break;
++    case VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB:
++        venus_cmd_create_blob(g, cmd);
++        break;
++    case VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB:
++        venus_cmd_map_blob(g, cmd);
++        break;
++    case VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB:
++        venus_cmd_unmap_blob(g, cmd);
++        break;
++    case VIRTIO_GPU_CMD_RESOURCE_UNREF:
++        if (!venus_cmd_unref(g, cmd)) {
++            virtio_gpu_simple_process_cmd(g, cmd);
++        }
++        break;
++    case VIRTIO_GPU_CMD_RESOURCE_CREATE_2D:
++        if (venus_id_taken(g, cmd)) {
++            cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
++            break;
++        }
++        /* fall through */
++    default:
++        virtio_gpu_simple_process_cmd(g, cmd);
++        break;
++    }
++
++    if (cmd->finished) {
++        return;
++    }
++    if (!cmd->error && (hdr->flags & VIRTIO_GPU_FLAG_FENCE) &&
++        (hdr->flags & VIRTIO_GPU_FLAG_INFO_RING_IDX)) {
++        if (!venus_has_context(VIRTIO_GPU_VENUS(g), hdr->ctx_id)) {
++            cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID;
++        } else if (!virgl_renderer_context_create_fence(hdr->ctx_id, 0,
++                                                        hdr->ring_idx,
++                                                        hdr->fence_id)) {
++            /* Answered by venus_fence_bh() once the GPU gets there. */
++            return;
++        } else {
++            cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
++        }
++    }
++    /* Everything else was done right away, and so was its fence. */
++    virtio_gpu_ctrl_response_nodata(g, cmd, cmd->error ? cmd->error :
++                                    VIRTIO_GPU_RESP_OK_NODATA);
++}
++
++/* Fences of one ring are passed in order, and later ones include earlier ones. */
++static void venus_fence_bh(void *opaque)
++{
++    VirtIOGPUVenus *v = opaque;
++    VirtIOGPU *g = VIRTIO_GPU(v);
++    QSLIST_HEAD(, VenusFence) done;
++    struct virtio_gpu_ctrl_command *cmd, *tmp;
++    VenusFence *fence;
++
++    QSLIST_MOVE_ATOMIC(&done, &v->fences);
++    while ((fence = QSLIST_FIRST(&done))) {
++        QSLIST_REMOVE_HEAD(&done, next);
++        QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
++            if (cmd->cmd_hdr.ctx_id != fence->ctx_id ||
++                cmd->cmd_hdr.ring_idx != fence->ring_idx ||
++                cmd->cmd_hdr.fence_id > fence->fence_id) {
++                continue;
++            }
++            virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
++            QTAILQ_REMOVE(&g->fenceq, cmd, next);
++            g->inflight--;
++            g_free(cmd);
++        }
++        g_free(fence);
++    }
++}
++
++/* Called by the renderer, from any thread. */
++static void venus_write_context_fence(void *opaque, uint32_t ctx_id,
++                                      uint32_t ring_idx, uint64_t fence_id)
++{
++    VirtIOGPUVenus *v = opaque;
++    VenusFence *fence = g_new(VenusFence, 1);
++
++    fence->ctx_id = ctx_id;
++    fence->ring_idx = ring_idx;
++    fence->fence_id = fence_id;
++    QSLIST_INSERT_HEAD_ATOMIC(&v->fences, fence, next);
++    qemu_bh_schedule(v->fence_bh);
++}
++
++static void venus_write_fence(void *opaque, uint32_t fence)
++{
++    /* Only for fences outside of any context, which are never created here. */
++}
++
++static struct virgl_renderer_callbacks venus_callbacks = {
++    .version = 3,
++    .write_fence = venus_write_fence,
++    .write_context_fence = venus_write_context_fence,
++};
++
++static void venus_drop_guest_state(VirtIOGPUVenus *v)
++{
++    QSLIST_HEAD(, VenusFence) done;
++    GHashTableIter iter;
++    gpointer key, value;
++    VenusFence *fence;
++
++    g_hash_table_iter_init(&iter, v->contexts);
++    while (g_hash_table_iter_next(&iter, &key, NULL)) {
++        g_hash_table_iter_remove(&iter);
++        virgl_renderer_context_destroy(GPOINTER_TO_UINT(key));
++    }
++    g_hash_table_iter_init(&iter, v->blobs);
++    while (g_hash_table_iter_next(&iter, NULL, &value)) {
++        g_hash_table_iter_remove(&iter);
++        venus_destroy_blob(v, value);
++    }
++
++    /* A new guest starts counting anew, old fences must not reach it. */
++    QSLIST_MOVE_ATOMIC(&done, &v->fences);
++    while ((fence = QSLIST_FIRST(&done))) {
++        QSLIST_REMOVE_HEAD(&done, next);
++        g_free(fence);
++    }
++}
++
++static void venus_reset(VirtIODevice *vdev)
++{
++    virtio_gpu_reset(vdev);
++    venus_drop_guest_state(VIRTIO_GPU_VENUS(vdev));
++}
++
++static void venus_gl_flushed(VirtIOGPUBase *b)
++{
++    virtio_gpu_process_cmdq(VIRTIO_GPU(b));
++}
++
++static void venus_realize(DeviceState *qdev, Error **errp)
++{
++    ERRP_GUARD();
++    VirtIOGPUVenus *v = VIRTIO_GPU_VENUS(qdev);
++    VirtIOGPUBase *b = VIRTIO_GPU_BASE(qdev);
++    const int flags = VIRGL_RENDERER_VENUS | VIRGL_RENDERER_NO_VIRGL |
++                      VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_THREAD_SYNC |
++                      VIRGL_RENDERER_ASYNC_FENCE_CB;
++    uint32_t version = 0, size = 0;
++
++#if HOST_BIG_ENDIAN
++    error_setg(errp, "Vulkan needs a little endian host");
++    return;
++#endif
++    if (!virtio_gpu_hostmem_enabled(b->conf) ||
++        !QEMU_IS_ALIGNED(b->conf.hostmem, qemu_real_host_page_size())) {
++        error_setg(errp, "hostmem must be set, in whole pages");
++        return;
++    }
++
++    v->contexts = g_hash_table_new(NULL, NULL);
++    v->blobs = g_hash_table_new(NULL, NULL);
++    v->fence_bh = qemu_bh_new(venus_fence_bh, v);
++
++    if (virgl_renderer_init(v, flags, &venus_callbacks)) {
++        error_setg(errp, "the Vulkan renderer did not start");
++        goto fail;
++    }
++    virgl_renderer_get_cap_set(VIRTIO_GPU_CAPSET_VENUS, &version, &size);
++    if (!size) {
++        error_setg(errp, "the Vulkan renderer offers nothing to the guest");
++        goto fail_renderer;
++    }
++
++    /*
++     * The flag stands for "3D without OpenGL" in the shared code: it offers 3D
++     * to the guest, and unlike the one for virgl it asks no display for a context.
++     */
++    b->conf.flags |= 1 << VIRTIO_GPU_FLAG_RUTABAGA_ENABLED |
++                     1 << VIRTIO_GPU_FLAG_BLOB_ENABLED |
++                     1 << VIRTIO_GPU_FLAG_CONTEXT_INIT_ENABLED;
++    b->virtio_config.num_capsets = cpu_to_le32(1);
++
++    virtio_gpu_device_realize(qdev, errp);
++    if (!*errp) {
++        return;
++    }
++
++fail_renderer:
++    virgl_renderer_cleanup(v);
++fail:
++    qemu_bh_delete(v->fence_bh);
++    g_hash_table_destroy(v->contexts);
++    g_hash_table_destroy(v->blobs);
++}
++
++static const VMStateDescription vmstate_venus = {
++    .name = "virtio-gpu-venus",
++    .unmigratable = 1,
++};
++
++static void venus_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    VirtioDeviceClass *vdc = VIRTIO_DEVICE_CLASS(klass);
++
++    VIRTIO_GPU_BASE_CLASS(klass)->gl_flushed = venus_gl_flushed;
++    VIRTIO_GPU_CLASS(klass)->process_cmd = venus_process_cmd;
++    vdc->realize = venus_realize;
++    vdc->reset = venus_reset;
++    dc->vmsd = &vmstate_venus;
++    dc->hotpluggable = false;
++}
++
++static const TypeInfo venus_types[] = {
++    {
++        .name = TYPE_VIRTIO_GPU_VENUS,
++        .parent = TYPE_VIRTIO_GPU,
++        .instance_size = sizeof(VirtIOGPUVenus),
++        .class_init = venus_class_init,
++    },
++    {
++        .name = TYPE_VENUS_MAPPING,
++        .parent = TYPE_OBJECT,
++        .instance_size = sizeof(VenusMapping),
++        .instance_finalize = venus_mapping_finalize,
++    },
++};
++
++DEFINE_TYPES(venus_types)
+diff -ruN a/include/hw/virtio/virtio-gpu-venus.h b/include/hw/virtio/virtio-gpu-venus.h
+--- a/include/hw/virtio/virtio-gpu-venus.h
++++ b/include/hw/virtio/virtio-gpu-venus.h
+@@ -0,0 +1,26 @@
++/*
++ * virtio-gpu with Vulkan for the guest, for hosts without OpenGL
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_VIRTIO_GPU_VENUS_H
++#define HW_VIRTIO_GPU_VENUS_H
++
++#include "hw/virtio/virtio-gpu.h"
++
++#define TYPE_VIRTIO_GPU_VENUS "virtio-gpu-venus-device"
++OBJECT_DECLARE_SIMPLE_TYPE(VirtIOGPUVenus, VIRTIO_GPU_VENUS)
++
++struct VirtIOGPUVenus {
++    VirtIOGPU parent_obj;
++
++    GHashTable *contexts;
++    GHashTable *blobs;
++
++    /* Passed fences, on their way from the renderer's threads. */
++    QEMUBH *fence_bh;
++    QSLIST_HEAD(, VenusFence) fences;
++};
++
++#endif
+diff -ruN a/ui/meson.build b/ui/meson.build
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -200,3 +200,7 @@
+ endif
+ 
+ modules += {'ui': ui_modules}
++
++if host_os != 'windows'
++  system_ss.add(files('shm-display.c'))
++endif
+diff -ruN a/ui/shm-display.c b/ui/shm-display.c
+--- a/ui/shm-display.c
++++ b/ui/shm-display.c
+@@ -0,0 +1,256 @@
++/*
++ * A display for a program on the same machine, through shared memory
++ *
++ * -device shm-display,path=PATH listens on a UNIX socket for one viewer. The
++ * picture is in the file PATH.N, whose number changes with its size. For every
++ * frame the viewer gets a ShmFrame, and it answers with any byte once it has
++ * taken the picture. Until then the file does not change; what the guest draws
++ * meanwhile is in the next frame. Nothing waits for a refresh timer.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "qemu/sockets.h"
++#include "hw/core/qdev-properties.h"
++#include "ui/console.h"
++#include "ui/surface.h"
++
++#include <sys/mman.h>
++
++#define TYPE_SHM_DISPLAY "shm-display"
++OBJECT_DECLARE_SIMPLE_TYPE(ShmDisplay, SHM_DISPLAY)
++
++#define SHM_FRAME_MAGIC 0x4d52464d /* "MFRM" */
++
++/* In the byte order of the machine. Pixels are 32 bit, as the guest has them. */
++typedef struct ShmFrame {
++    uint32_t magic;
++    uint32_t file;
++    uint32_t width;
++    uint32_t height;
++    uint32_t stride;
++    uint32_t sequence;
++} ShmFrame;
++
++struct ShmDisplay {
++    DeviceState parent_obj;
++
++    char *path;
++    DisplayChangeListener dcl;
++    DisplaySurface *surface;
++
++    int listener;
++    int viewer;
++    bool taken;             /* the viewer is done with the last frame */
++
++    ShmFrame frame;
++    void *pixels;
++    size_t size;
++    int top, bottom;        /* rows that differ from the file */
++};
++
++static void shm_hang_up(ShmDisplay *s)
++{
++    if (s->viewer >= 0) {
++        qemu_set_fd_handler(s->viewer, NULL, NULL, NULL);
++        close(s->viewer);
++        s->viewer = -1;
++    }
++}
++
++static void shm_drop_file(ShmDisplay *s)
++{
++    if (s->pixels) {
++        g_autofree char *name = g_strdup_printf("%s.%u", s->path, s->frame.file);
++
++        munmap(s->pixels, s->size);
++        unlink(name);
++        s->pixels = NULL;
++    }
++}
++
++static bool shm_new_file(ShmDisplay *s, uint32_t width, uint32_t height)
++{
++    g_autofree char *name = NULL;
++    int fd;
++
++    shm_drop_file(s);
++    s->frame.file++;
++    s->frame.width = width;
++    s->frame.height = height;
++    s->frame.stride = width * 4;
++    s->size = (size_t)s->frame.stride * height;
++
++    name = g_strdup_printf("%s.%u", s->path, s->frame.file);
++    fd = open(name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++    if (fd < 0) {
++        return false;
++    }
++    if (ftruncate(fd, s->size) == 0) {
++        s->pixels = mmap(NULL, s->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        if (s->pixels == MAP_FAILED) {
++            s->pixels = NULL;
++        }
++    }
++    close(fd);
++    if (!s->pixels) {
++        unlink(name);
++        return false;
++    }
++    s->top = 0;
++    s->bottom = height;
++    return true;
++}
++
++static void shm_publish(ShmDisplay *s)
++{
++    DisplaySurface *surface = s->surface;
++    int width, height;
++
++    if (s->viewer < 0 || !s->taken || !surface || s->top >= s->bottom ||
++        surface_bits_per_pixel(surface) != 32) {
++        return;
++    }
++    width = surface_width(surface);
++    height = surface_height(surface);
++    if ((!s->pixels || width != s->frame.width || height != s->frame.height) &&
++        !shm_new_file(s, width, height)) {
++        error_report("shm-display: no memory for the picture: %s", strerror(errno));
++        shm_hang_up(s);
++        return;
++    }
++
++    for (int y = s->top; y < MIN(s->bottom, height); y++) {
++        memcpy((uint8_t *)s->pixels + (size_t)y * s->frame.stride,
++               (uint8_t *)surface_data(surface) + (size_t)y * surface_stride(surface),
++               s->frame.stride);
++    }
++    s->top = INT_MAX;
++    s->bottom = 0;
++    s->frame.sequence++;
++    s->taken = false;
++    if (send(s->viewer, &s->frame, sizeof(s->frame), 0) != sizeof(s->frame)) {
++        shm_hang_up(s);
++    }
++}
++
++static void shm_all_changed(ShmDisplay *s)
++{
++    s->top = 0;
++    s->bottom = INT_MAX;
++}
++
++static void shm_viewer_answers(void *opaque)
++{
++    ShmDisplay *s = opaque;
++    char bytes[16];
++    ssize_t n = recv(s->viewer, bytes, sizeof(bytes), 0);
++
++    if (n > 0) {
++        s->taken = true;
++        shm_publish(s);
++    } else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
++        shm_hang_up(s);
++    }
++}
++
++static void shm_viewer_comes(void *opaque)
++{
++    ShmDisplay *s = opaque;
++    int fd = qemu_accept(s->listener, NULL, NULL);
++
++    if (fd < 0) {
++        return;
++    }
++    /* A new viewer takes over from one that may be gone without a word. */
++    shm_hang_up(s);
++    if (!qemu_set_blocking(fd, false, NULL)) {
++        close(fd);
++        return;
++    }
++#ifdef SO_NOSIGPIPE
++    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &(int){ 1 }, sizeof(int));
++#endif
++    s->viewer = fd;
++    s->taken = true;
++    qemu_set_fd_handler(fd, shm_viewer_answers, NULL, s);
++    shm_all_changed(s);
++    shm_publish(s);
++}
++
++static void shm_gfx_update(DisplayChangeListener *dcl, int x, int y, int w, int h)
++{
++    ShmDisplay *s = container_of(dcl, ShmDisplay, dcl);
++
++    s->top = MIN(s->top, MAX(y, 0));
++    s->bottom = MAX(s->bottom, y + h);
++    shm_publish(s);
++}
++
++static void shm_gfx_switch(DisplayChangeListener *dcl, DisplaySurface *surface)
++{
++    ShmDisplay *s = container_of(dcl, ShmDisplay, dcl);
++
++    s->surface = surface;
++    shm_all_changed(s);
++    shm_publish(s);
++}
++
++static const DisplayChangeListenerOps shm_ops = {
++    .dpy_name = "shm",
++    .dpy_gfx_update = shm_gfx_update,
++    .dpy_gfx_switch = shm_gfx_switch,
++};
++
++static void shm_realize(DeviceState *dev, Error **errp)
++{
++    ShmDisplay *s = SHM_DISPLAY(dev);
++    QemuConsole *con = qemu_console_lookup_by_index(0);
++
++    if (!s->path || !con) {
++        error_setg(errp, !con ? "shm-display must come after a graphics device"
++                              : "path must be set");
++        return;
++    }
++    s->listener = unix_listen(s->path, errp);
++    if (s->listener < 0) {
++        return;
++    }
++    s->viewer = -1;
++    s->frame.magic = SHM_FRAME_MAGIC;
++    s->dcl.ops = &shm_ops;
++    s->dcl.con = con;
++    qemu_console_register_listener(con, &s->dcl, &shm_ops);
++    qemu_set_fd_handler(s->listener, shm_viewer_comes, NULL, s);
++}
++
++static const Property shm_properties[] = {
++    DEFINE_PROP_STRING("path", ShmDisplay, path),
++};
++
++static void shm_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "Display for a local program, through shared memory";
++    dc->realize = shm_realize;
++    dc->hotpluggable = false;
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++    device_class_set_props(dc, shm_properties);
++}
++
++static const TypeInfo shm_types[] = {
++    {
++        .name = TYPE_SHM_DISPLAY,
++        .parent = TYPE_DEVICE,
++        .instance_size = sizeof(ShmDisplay),
++        .class_init = shm_class_init,
++    },
++};
++
++DEFINE_TYPES(shm_types)

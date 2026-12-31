@@ -8,6 +8,7 @@
 "均衡 · 最高 1600 × 1000" = "Équilibré · jusqu’à 1600 × 1000";
 "高清 · 最高 2560 × 1600" = "Net · jusqu’à 2560 × 1600";
 "流畅模式（480 × 1080）" = "Mode fluide (480 × 1080)";
+"GPU 加速" = "Accélération GPU";
 "允许 HarmonyOS 通过 Mac 联网" = "Autoriser HarmonyOS à utiliser le réseau du Mac";
 "本次启动允许联网。" = "L’accès au réseau est autorisé pour cette session.";
 "本次启动处于离线模式，无法连接激活服务。" = "Cette session est hors ligne ; les services d’activation sont inaccessibles.";

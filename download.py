@@ -12,8 +12,9 @@ import time
 import zipfile
 from firmware import Remote
 
-CHUNK = 4 << 20
-CONNECTIONS = 4
+# Small ranges spend most of their time on new connections.
+CHUNK = 16 << 20
+CONNECTIONS = 12
 
 
 def ordered_ranges(read, starts, connections=CONNECTIONS):
