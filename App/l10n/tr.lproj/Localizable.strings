@@ -10,6 +10,7 @@
 "原生 · 与 Mac 屏幕一致" = "Yerel · Mac ekranıyla aynı";
 "流畅模式（480 × 1080）" = "Akıcı mod (480 × 1080)";
 "GPU 加速" = "GPU hızlandırma";
+"使用刘海两侧的屏幕" = "Çentiğin iki yanındaki ekranı kullan";
 "允许 HarmonyOS 通过 Mac 联网" = "HarmonyOS'un Mac ağını kullanmasına izin ver";
 "本次启动允许联网。" = "Bu oturumda ağ erişimine izin verildi.";
 "本次启动处于离线模式，无法连接激活服务。" = "Bu oturum çevrimdışı; etkinleştirme hizmetlerine ulaşılamıyor.";

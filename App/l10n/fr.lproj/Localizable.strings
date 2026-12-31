@@ -10,6 +10,7 @@
 "原生 · 与 Mac 屏幕一致" = "Natif · identique à l’écran du Mac";
 "流畅模式（480 × 1080）" = "Mode fluide (480 × 1080)";
 "GPU 加速" = "Accélération GPU";
+"使用刘海两侧的屏幕" = "Utiliser l’écran de chaque côté de l’encoche";
 "允许 HarmonyOS 通过 Mac 联网" = "Autoriser HarmonyOS à utiliser le réseau du Mac";
 "本次启动允许联网。" = "L’accès au réseau est autorisé pour cette session.";
 "本次启动处于离线模式，无法连接激活服务。" = "Cette session est hors ligne ; les services d’activation sont inaccessibles.";

@@ -28,6 +28,7 @@ final class Session: ObservableObject {
         lite=prefs.object(forKey:device+".lite") as? Bool ?? true
         network=prefs.bool(forKey:device+".network")
         gpu=prefs.object(forKey:device+".gpu") as? Bool ?? true
+        notch=prefs.object(forKey:device+".notch") as? Bool ?? true
         cpus=prefs.integer(forKey:device+".cpus")
         memory=prefs.integer(forKey:device+".memory")
         if ![2,4,6,8].contains(cpus){ cpus=Self.defaultCores(for:device) }
@@ -48,10 +49,17 @@ final class Session: ObservableObject {
     static func defaultMemory(for device:String)->Int { device=="pc" ? memoryChoices.last! : 4096 }
     @Published var quality="native"
     @Published var mouseAvailable=false
+    // The shape HarmonyOS wants for the pointer, -1 for none. Unknown while it
+    // draws the pointer itself.
+    var guestCursor:Int? { didSet {if guestCursor != oldValue {cursorChanged?()}} }
+    var cursorChanged:(()->Void)?
     @Published var desktopReady=false
     @Published var lite=true
     @Published var network=false
     @Published var gpu=true
+    @Published var notch=true
+    // Whether this start has the size of the whole screen.
+    private(set) var fillsNotch=false
     @Published private(set) var sessionNetwork=false
     @Published var cpus=2
     @Published var memory=4096
@@ -61,7 +69,9 @@ final class Session: ObservableObject {
     private var findingBack=false
     private var controlPipe:Pipe?
     var acceptsInput:Bool { controlsReady && (action != "preview" || guestKeys) }
-    func saveSettings(_ cpu:Int,_ ram:Int,_ online:Bool,_ low:Bool,_ mode:String,_ accelerated:Bool) {
+    func saveSettings(_ cpu:Int,_ ram:Int,_ online:Bool,_ low:Bool,_ mode:String,_ accelerated:Bool,_ whole:Bool) {
+        notch=whole
+        UserDefaults.standard.set(whole,forKey:device+".notch")
         gpu=accelerated
         UserDefaults.standard.set(accelerated,forKey:device+".gpu")
         quality=mode
@@ -304,7 +314,7 @@ final class Session: ObservableObject {
         var environment=ProcessInfo.processInfo.environment
         environment["MACMONY_CPUS"]=String(cpus)
         environment["MACMONY_RAM"]=String(memory)
-        mouseAvailable=false;desktopReady=false
+        mouseAvailable=false;desktopReady=false;guestCursor=nil
         environment["MACMONY_QUALITY"]=quality
         sessionNetwork = network && ["install","boot"].contains(mode)
         environment["MACMONY_LITE"]=lite && !pc ? "1":"0"
@@ -313,7 +323,8 @@ final class Session: ObservableObject {
         environment["MACMONY_NETWORK"]=sessionNetwork ? "1":"0"
         if pc, let screen = (NSApp.mainWindow ?? NSApp.keyWindow)?.screen ?? NSScreen.main {
             let size=screen.frame.size
-            let usableHeight=size.height-screen.safeAreaInsets.top
+            fillsNotch=notch && FullDisplay.fits(screen)
+            let usableHeight=size.height-(fillsNotch ? 0:screen.safeAreaInsets.top)
             environment["MACMONY_DESKTOP"]="\(Int(size.width))x\(Int(usableHeight))@\(Int(screen.backingScaleFactor))"
         }
         task.environment=environment
@@ -354,6 +365,7 @@ final class Session: ObservableObject {
                         } else if line.hasPrefix("@guest ") {
                             let phase = String(line.dropFirst(7))
                             if phase=="pointer ready" {self.mouseAvailable=true}
+                            if phase.hasPrefix("cursor ") {self.guestCursor=Int(phase.dropFirst(7))}
                             if phase=="state preparing" {self.status=L("正在挂载华为固件…")}
                             if phase=="state starting" {self.status=L("正在启动 HarmonyOS…")}
                             if phase=="state running" {
@@ -527,8 +539,35 @@ struct Launcher: View {
     @State private var savedColumns:NavigationSplitViewVisibility = .all
     @State private var window:NSWindow?
     private var showingPC:Bool { s.pc && laptop.displaying }
+    @State private var whole:FullDisplay?
+    private func cover() {
+        guard whole==nil,let window,let screen=window.screen else {return}
+        let display=FullDisplay(on:screen,ComputerDisplay(session:laptop,settings:$settings,full:true)) {uncover()}
+        whole=display
+        display.open()
+        window.orderOut(nil)
+    }
+    private func uncover() {
+        guard let display=whole else {return}
+        whole=nil
+        window?.makeKeyAndOrderFront(nil)
+        display.finish()
+    }
+    private func toggleFull() {
+        if showingPC,laptop.fillsNotch,!full {cover()} else {window?.toggleFullScreen(nil)}
+    }
     private func updateDesktop() {
         guard let window,window.attachedSheet==nil,!entering else {return}
+        if !showingPC {
+            uncover()
+            if !window.styleMask.contains(.fullScreen) {autoFull=false}
+        } else if laptop.fillsNotch {
+            if !autoFull && !window.styleMask.contains(.fullScreen) {
+                autoFull=true
+                cover()
+            }
+            return
+        }
         if showingPC && !window.styleMask.contains(.fullScreen) && !autoFull {
             savedColumns=columns
             entering=true
@@ -639,7 +678,8 @@ struct Launcher: View {
             }
         } detail:{
             Group {
-                if s.displaying && s.pc {ComputerDisplay(session:s,settings:$settings,full:full)}
+                if s.displaying && s.pc && whole != nil {Color.black}
+                else if s.displaying && s.pc {ComputerDisplay(session:s,settings:$settings,full:full)}
                 else if s.displaying {PhoneDisplay(session:s,settings:$settings)}
                 else if shell { terminal }
                 else { dashboard }
@@ -652,7 +692,7 @@ struct Launcher: View {
                     Button { events=""; keys=true } label:{ Image(systemName:"keyboard") }.help("键盘映射测试")
                 }
                 Button { logs=true } label:{Image(systemName:"text.alignleft")}.help("查看日志")
-                Button { NSApp.keyWindow?.toggleFullScreen(nil) } label:{
+                Button {toggleFull()} label:{
                     Image(systemName:full ? "arrow.down.right.and.arrow.up.left":"arrow.up.left.and.arrow.down.right")
                 }.help("切换全屏")
             }

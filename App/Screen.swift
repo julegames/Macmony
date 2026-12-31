@@ -72,20 +72,22 @@ final class SharedDisplay {
               let memory=mmap(nil,size,PROT_READ,MAP_SHARED,source,0),memory != MAP_FAILED else {throw ScreenError.protocolMismatch}
         pixels=memory;length=size;file=number
     }
+    private func spare(_ width:Int,_ height:Int) throws -> IOSurface {
+        guard surfaces.count<8,let new=IOSurface(properties:[.width:width,.height:height,.bytesPerElement:4,
+                                                             .pixelFormat:kCVPixelFormatType_32BGRA]) else {throw ScreenError.disconnected}
+        if let space=CGColorSpace(name:CGColorSpace.sRGB)?.copyPropertyList() {
+            IOSurfaceSetValue(new,kIOSurfaceColorSpace,space)
+        }
+        surfaces.append(new)
+        return new
+    }
     private func surface(_ width:Int,_ height:Int) throws -> IOSurface {
         if surfaces.first?.width != width || surfaces.first?.height != height {
             surfaces=[]
-            for _ in 0..<4 {
-                guard let new=IOSurface(properties:[.width:width,.height:height,.bytesPerElement:4,
-                                                    .pixelFormat:kCVPixelFormatType_32BGRA]) else {throw ScreenError.disconnected}
-                if let space=CGColorSpace(name:CGColorSpace.sRGB)?.copyPropertyList() {
-                    IOSurfaceSetValue(new,kIOSurfaceColorSpace,space)
-                }
-                surfaces.append(new)
-            }
+            for _ in 0..<4 {_=try spare(width,height)}
         }
         // Take turns, but never draw over one that is on screen.
-        let next=surfaces.firstIndex{!$0.isInUse} ?? 0
+        guard let next=surfaces.firstIndex(where:{!$0.isInUse}) else {return try spare(width,height)}
         let chosen=surfaces.remove(at:next)
         surfaces.append(chosen)
         return chosen

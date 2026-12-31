@@ -10,6 +10,7 @@
 "原生 · 与 Mac 屏幕一致" = "Native · same as the Mac screen";
 "流畅模式（480 × 1080）" = "Smooth mode (480 × 1080)";
 "GPU 加速" = "GPU acceleration";
+"使用刘海两侧的屏幕" = "Use the screen beside the notch";
 "允许 HarmonyOS 通过 Mac 联网" = "Allow HarmonyOS to use the Mac's network";
 "本次启动允许联网。" = "Network access is allowed for this session.";
 "本次启动处于离线模式，无法连接激活服务。" = "This session is offline; activation services cannot be reached.";

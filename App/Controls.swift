@@ -9,6 +9,7 @@ struct VMSettings: View {
     @State private var lite:Bool
     @State private var network:Bool
     @State private var gpu:Bool
+    @State private var notch:Bool
     init(session:Session){
         self.session=session
         _cores=State(initialValue:session.cpus)
@@ -16,6 +17,7 @@ struct VMSettings: View {
         _lite=State(initialValue:session.lite)
         _network=State(initialValue:session.network)
         _gpu=State(initialValue:session.gpu)
+        _notch=State(initialValue:session.notch)
         _ram=State(initialValue:session.memory)
     }
     var body:some View {
@@ -39,6 +41,9 @@ struct VMSettings: View {
                 }
                 if !session.pc { Toggle("流畅模式（480 × 1080）",isOn:$lite) }
                 Toggle("GPU 加速",isOn:$gpu)
+                if session.pc && NSScreen.screens.contains(where:FullDisplay.fits) {
+                    Toggle("使用刘海两侧的屏幕",isOn:$notch)
+                }
                 Toggle("允许 HarmonyOS 通过 Mac 联网",isOn:$network)
             }
             if session.displaying && session.action != "preview" {
@@ -48,10 +53,10 @@ struct VMSettings: View {
             Text("设置仅适用于这台虚拟机，停止后再次启动生效。").font(.callout).foregroundStyle(.secondary)
             Divider()
             HStack {
-                Button("恢复默认"){cores=Session.defaultCores(for:session.device);ram=Session.defaultMemory(for:session.device);network=false;lite=true;quality="native";gpu=true}
+                Button("恢复默认"){cores=Session.defaultCores(for:session.device);ram=Session.defaultMemory(for:session.device);network=false;lite=true;quality="native";gpu=true;notch=true}
                 Spacer()
                 Button("取消"){dismiss()}.keyboardShortcut(.cancelAction)
-                Button("保存"){session.saveSettings(cores,ram,network,lite,quality,gpu);dismiss()}.keyboardShortcut(.defaultAction)
+                Button("保存"){session.saveSettings(cores,ram,network,lite,quality,gpu,notch);dismiss()}.keyboardShortcut(.defaultAction)
             }
         }.padding(24).frame(width:410)
     }

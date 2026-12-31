@@ -376,7 +376,7 @@ def session(base,runtime,assets,*,test_monitor=False):
                             for raw in stream:
                                 if raw.startswith(b'film'):continue
                                 line=raw[:512].decode(errors='replace').strip()
-                                if line.startswith(('pointer ready','state ','error ','apps ','again ','frames ','asleep ','reveal','hello ')):
+                                if line.startswith(('pointer ready','cursor ','state ','error ','apps ','again ','frames ','asleep ','reveal','hello ')):
                                     print('@guest '+line,flush=True)
                                 if line=='state running':
                                     started.set()

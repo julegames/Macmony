@@ -2,38 +2,81 @@
 from pathlib import Path
 p=Path('ios/guest/host.cc')
 s=p.read_text()
+s='#include <cmath>\n#define MACMONY_STEP 0.00379 // pixels for a step at one dot per inch, measured\n'+s
+order="static void order(const std::string&l){"
+assert s.count(order)==1
+s=s.replace(order,r'''
+// The Mac draws the pointer, which is ahead of any picture from here. HarmonyOS
+// gets empty images for the shapes that the Mac has too, and tells which it wants.
+static std::atomic<uint64_t> shape_asked{0};
+static const std::string shape_none="<svg width=\"40px\" height=\"40px\" viewBox=\"0 0 40 40\" version=\"1.1\" xmlns=\"http://www.w3.org/2000/svg\"></svg>\n";
+static bool shape_hide() {
+    const std::string at=ROOT "/data/service/el1/public/multimodalinput/mouse_icon/";
+    struct stat s;
+    if(stat((at+"Default.svg").c_str(),&s))return false;
+    for(auto name:{"East","West","South","North","West_East","North_South","North_East","North_West",
+                   "South_East","South_West","North_East_South_West","North_West_South_East","Cross","Copy",
+                   "Forbid","Hand_Grabbing","Hand_Open","Hand_Pointing","Resize_Left_Right","Resize_Up_Down",
+                   "Text_Cursor","Zoom_In","Zoom_Out","Horizontal_Text_Cursor","Cursor_Cross","Default"}) {
+        const std::string file=at+name+".svg";
+        if(!stat(file.c_str(),&s) && s.st_size!=(off_t)shape_none.size() && !write_file(file,shape_none,0644))return false;
+    }
+    return true;
+}
+static void shape_watch() {
+    // HarmonyOS unpacks the images when it starts and keeps the first one it reads.
+    while(input[3]<0) {shape_hide(); usleep(20000);}
+    int told=-2;
+    for(;;usleep(60000)) {
+        if(ms()-shape_asked>600 || stopping || !shape_hide())continue;
+        const std::string d=result("hidumper -s MultimodalInput -a -c 2>/dev/null",true,2000);
+        auto at=d.find("currentMouseStyle");
+        int size,color,shape,skip,pid,who,seen;
+        if(at==d.npos || sscanf(d.c_str()+at,"currentMouseStyle | %d | %d | %d",&size,&color,&shape)!=3)continue;
+        // An app may hide it, a game or a film for example.
+        at=d.find("hasDisplay");
+        if(at!=d.npos)at=d.find("\n|",at);
+        if(at!=d.npos && sscanf(d.c_str()+at," | %d | %d | %d | %d | %d",&skip,&skip,&skip,&skip,&pid)==5)
+            for(auto i=d.find("Visible Info");i!=d.npos;i=d.find("\n|",i+1))
+                if(sscanf(d.c_str()+i," | %d | %d",&who,&seen)==2 && who==pid && !seen)shape=-1;
+        if(shape!=told)app_event("cursor %d",told=shape);
+    }
+}
+'''+order)
 marker="switch(k){ case 'T':"
 assert s.count(marker)==1
 p.write_text(s.replace(marker,r'''switch(k){
     case 'M': {
         std::lock_guard<std::mutex> guard(im);
         if(conf.get("device.model")!="HAD-W24") return;
+        shape_asked=ms();
         if(input[3]<0) {
             input[3]=input_device(3,"msh mouse","PROP=0\nEV=7\nKEY=70000 0 0 0 0\nREL=143\n");
             if(input[3]>=0) { usleep(1200000); app_event("pointer ready"); }
         }
         if(input[3]<0 || sscanf(r,"%d %d %d",&a,&b,&c)!=3) return;
-        // How HarmonyOS turns mouse steps into pixels, measured: a step that comes
-        // behind two others moves dpi*0.00379 pixels, or 1.75 times that when they
-        // were small. So each movement has two small ones in front, to and fro.
-        static const double jump=conf.num("dpi",160)*0.00379, step=jump*1.75;
+        // desktop.inc makes a step move the pointer by the same distance at any speed.
+        // Keep what is less than a step, so that nothing is ever lost.
+        static const double step=conf.num("dpi",160)*MACMONY_STEP;
         static double restx, resty;
         std::vector<Ev> e; timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
         auto move=[&](int x,int y){
+            if(!x && !y)return;
             if(x)e.push_back({t.tv_sec,t.tv_nsec/1000,EV_REL,REL_X,x});
             if(y)e.push_back({t.tv_sec,t.tv_nsec/1000,EV_REL,REL_Y,y});
             e.push_back({t.tv_sec,t.tv_nsec/1000,0,0,0});
         };
-        if(a==0 && b>=-8192 && b<=8192 && c>=-8192 && c<=8192) { // by b, c pixels
-            restx+=b/step; resty+=c/step;
-            const int x=(int)restx, y=(int)resty;
-            restx-=x; resty-=y;
-            if(x || y) { move(1,0); move(-1,0); move(x,y); }
-        }
-        if(a==3 && b>=0 && b<=8192 && c>=0 && c<=8192) { // to pixel b, c
+        auto by=[&](double x,double y){
+            restx+=x/step; resty+=y/step;
+            const int stepsx=(int)std::lround(restx), stepsy=(int)std::lround(resty);
+            restx-=stepsx; resty-=stepsy;
+            move(stepsx,stepsy);
+        };
+        if(a==0 && b>=-8192 && b<=8192 && c>=-8192 && c<=8192)by(b,c); // by b, c pixels
+        if(a==3 && b>=0 && b<=8192 && c>=0 && c<=8192) { // to pixel b, c, by way of the corner
             restx=resty=0;
             move(-16384,-16384); move(-16384,-16384);
-            move((int)(b/jump+.5),(int)(c/jump+.5));
+            by(b,c);
         }
         if(!e.empty())(void)!write(input[3],e.data(),e.size()*sizeof(Ev));
         if(a==1 && b>=0 && b<3 && (c==0 || c==1))tell(3,{{EV_KEY,BTN_LEFT+b,c}});
@@ -44,6 +87,12 @@ p.write_text(s.replace(marker,r'''switch(k){
         return;
     }
     case 'T':'''))
+
+p=Path('ios/guest/host.cc')
+s=p.read_text()
+hello='app_event("hello 1");'
+assert s.count(hello)==1
+p.write_text(s.replace(hello,hello+' if(conf.get("device.model")=="HAD-W24")std::thread(shape_watch).detach();'))
 
 # HarmonyOS opens a new device as soon as its file appears, and the file's last
 # permission bits tell it the kind. Setting them afterwards lost the mouse at times.

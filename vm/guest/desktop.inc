@@ -32,9 +32,19 @@ static void macmony_wallpapers() {
             }
 }
 
+// Huawei adds movements between a mouse's reports, to make up for slow mice. They
+// made the way of the pointer unpredictable, and it left the Mac's behind.
+static void macmony_pointer() {
+    amend("sys_prod/etc/multimodalinput/plugin_info.xml",[](std::string s) {
+        const std::string on="\"pointerPredictInsertionSwitch\" value=\"";
+        return replace_all(s,on+"true",on+"false");
+    });
+}
+
 static void macmony_pc_drivers() {
     using std::string;
     macmony_wallpapers();
+    macmony_pointer();
     const string directory = "vendor/etc/vulkan/icd.d";
     const auto icd=read_file("/g/files/"+directory+"/vulkan_driver_v200.json");
     if(!icd.empty()) {

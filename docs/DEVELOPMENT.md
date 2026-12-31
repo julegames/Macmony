@@ -57,11 +57,23 @@ open build/Macmony.app
 
 `vm/guest/pointer.py` 中的鼠标消息：
 
-- `M 0 x y`：移动若干像素。HarmonyOS 会按速度放大鼠标位移，所以每次移动前先发送两个相互抵消的小位移，使倍率固定。
-- `M 3 x y`：把指针放到指定像素。
+- `M 0 x y`：移动若干像素。
+- `M 3 x y`：经左上角把指针放到指定像素，应用只在开始时使用一次。
 - `M 2 y x`：滚动，120 为滚轮的一格。libinput 会忽略滚轮的前半格，因此鼠标通过 quirks 声明为 scroll point，并设置 `MOUSE_DPI`。
 
 设备节点用 `mkfifo` 一次建好权限。权限的末几位表示设备类型，若先创建再修改，HarmonyOS 有时会认不出鼠标。
+
+华为的 `pc.mouse.predictInsertion` 插件会在鼠标的两次报告之间插入预测位移，使指针移动的距离无法预测。`desktop.inc` 关闭它之后，每一步固定移动 dpi/264.16 像素，指针因此始终与 Mac 的重合。
+
+鼠标指针由 Mac 绘制，所以没有虚拟机画面的延迟。`pointer.py` 把 HarmonyOS 的指针图片换成空白图片，并在鼠标移动时查询需要的形状，以 `cursor N` 告诉应用。N 是 HarmonyOS 的 `POINTER_STYLE`，-1 表示隐藏。Mac 没有的形状仍由 HarmonyOS 绘制。HarmonyOS 启动时就会读取第一张图片，所以必须在它解压后立即替换。
+
+### 画面撕裂的原因
+
+客体的所有画面都画在同一块内存里，QEMU 收到命令后才复制。下一帧常常先画了进去，Mac 看到的就是两帧各一部分。`screen.py` 在每帧之后提交一个空命令并等待它的 fence，命令按顺序执行，此时复制已经完成。软件渲染没有这种命令，保持原样。
+
+### 刘海两侧的屏幕
+
+macOS 自带的全屏总是让刘海两侧保持黑色。`App/FullScreen.swift` 改用一个覆盖整个屏幕的无边框窗口，可以在设置中关闭。HarmonyOS 能通过 `display_manager_config.xml` 的 `defaultDisplayCutoutPath` 得知刘海的位置，但实测最大化的窗口不会避开它，所以没有写入。
 
 ### 壁纸全黑的原因
 

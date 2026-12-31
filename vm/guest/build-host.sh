@@ -13,6 +13,7 @@ cp "$(dirname "$0")/desktop.inc" "$out/desktop.inc"
 git -C "$checkout" archive "$revision" ios/guest protocol LICENSE | tar -xf - -C "$work"
 cp "$out/desktop.inc" "$work/ios/guest/desktop.inc"
 cp "$(dirname "$0")/pointer.py" "$work/pointer.py"
+cp "$(dirname "$0")/screen.py" "$work/screen.py"
 cd "$work"
 # Keep upstream's oobe_page.json, which removes Huawei's activation-lock and
 # recovery-key pages from the first-boot guide (the same four keys as Droidmony).
@@ -56,6 +57,7 @@ fs='(conf.get("device.model")=="HAD-W24" && !strcmp(p,"sys_prod")) ? "ext4" : "e
 host.write_text(src.replace(mount,mount.replace('"erofs"',fs)))
 PY
 python3 pointer.py
+python3 screen.py
 gccdir=$(find "$root/usr/lib/gcc/aarch64-alpine-linux-musl" -mindepth 1 -maxdepth 1 -type d | head -1)
 clang++ --target=aarch64-alpine-linux-musl --sysroot="$root" --gcc-install-dir="$gccdir" \
     -stdlib=libstdc++ -static -std=c++20 -O2 -march=armv8-a -fno-exceptions \

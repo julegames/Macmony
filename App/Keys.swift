@@ -50,6 +50,7 @@ struct DesktopPanel: NSViewRepresentable {
     }
     func updateNSView(_ panel:Panel, context:Context) {
         panel.session=session
+        session.cursorChanged={[weak panel] in panel?.shape()}
         panel.useMouse=session.mouseAvailable && session.desktopReady && !session.waitingForDisplay && session.acceptsInput
     }
     static func dismantleNSView(_ view:Panel, coordinator:()) { view.releaseHeld() }
@@ -67,7 +68,7 @@ struct DesktopPanel: NSViewRepresentable {
                 releaseHeld()
                 localMode.toggle()
                 window?.invalidateCursorRects(for:self)
-                (guestMouse ? Self.invisible : NSCursor.arrow).set()
+                cursor.set()
                 return true
             }
             return super.performKeyEquivalent(with:event)
@@ -75,14 +76,43 @@ struct DesktopPanel: NSViewRepresentable {
         // Where HarmonyOS has its pointer, in its own pixels. Unknown until placed.
         private var pointer:CGPoint?
         private var scrolled=CGPoint.zero
-        private var lastMove:TimeInterval=0
-        // The guest draws its own pointer; hide only the Mac pointer while it is in use.
+        // The Mac's own pointer is ahead of any picture. It takes the shape that
+        // HarmonyOS wants. The few shapes the Mac lacks are drawn by HarmonyOS.
+        private var cursor:NSCursor {
+            guard guestMouse else {return .arrow}
+            switch session?.guestCursor {
+            case 0: return .arrow
+            case 1,2,5,22: return .resizeLeftRight
+            case 3,4,6,23: return .resizeUpDown
+            case 7,10,11: return Self.diagonal(.topRight)
+            case 8,9,12: return Self.diagonal(.topLeft)
+            case 13,40: return .crosshair
+            case 14: return .dragCopy
+            case 15: return .operationNotAllowed
+            case 17: return .closedHand
+            case 18: return .openHand
+            case 19: return .pointingHand
+            case 26: return .iBeam
+            case 27: if #available(macOS 15.0,*) {return .zoomIn}; return .arrow
+            case 28: if #available(macOS 15.0,*) {return .zoomOut}; return .arrow
+            case 39: return .iBeamCursorForVerticalLayout
+            default: return Self.invisible
+            }
+        }
+        private enum Corner {case topLeft,topRight}
+        private static func diagonal(_ corner:Corner)->NSCursor {
+            if #available(macOS 15.0,*) {return .frameResize(position:corner == .topLeft ? .topLeft : .topRight,directions:.all)}
+            return .crosshair
+        }
+        private var inside=false
+        func shape() {if inside {cursor.set()}}
         private static let invisible=NSCursor(image:NSImage(size:NSSize(width:16,height:16)),hotSpot:.zero)
         var useMouse=false { didSet {
             if oldValue != useMouse {
                 releaseHeld()
+                pointer=nil
                 window?.invalidateCursorRects(for:self)
-                (guestMouse ? Self.invisible : NSCursor.arrow).set()
+                cursor.set()
             }
         }}
         override func updateTrackingAreas() {
@@ -93,36 +123,38 @@ struct DesktopPanel: NSViewRepresentable {
             addTrackingArea(tracking)
         }
         override func cursorUpdate(with event:NSEvent) {
-            (guestMouse ? Self.invisible : NSCursor.arrow).set()
+            inside=true
+            cursor.set()
         }
         override func mouseExited(with event:NSEvent) {
             releaseHeld()
+            inside=false
             NSCursor.arrow.set()
         }
         override func mouseMoved(with event:NSEvent) {
             guard guestMouse,window?.isKeyWindow==true else {return}
-            Self.invisible.set()
+            inside=true
+            cursor.set()
             follow(event)
         }
         // Keep the pointer in HarmonyOS under the Mac's own.
         private func follow(_ event:NSEvent) {
             guard bounds.width>0,bounds.height>0,let screen=session?.screenSize else {return}
             let p=convert(event.locationInWindow,from:nil)
-            let to=CGPoint(x:(max(0,min(1,p.x/bounds.width))*(screen.width-1)).rounded(),
-                           y:(max(0,min(1,p.y/bounds.height))*(screen.height-1)).rounded())
-            // Its movements come out a few percent short. Place it exactly when the
-            // hand starts to move again, where the correction is not seen, and push
-            // past an edge that the Mac's pointer has reached.
-            let rested=event.timestamp-lastMove>0.4
-            lastMove=event.timestamp
-            if let from=pointer, !(rested && buttons.isEmpty) {
+            let end=CGPoint(x:screen.width-1,y:screen.height-1)
+            let to=CGPoint(x:min(end.x,(max(0,p.x/bounds.width)*screen.width).rounded(.down)),
+                           y:min(end.y,(max(0,p.y/bounds.height)*screen.height).rounded(.down)))
+            // It follows exactly, so it is placed only once. That takes it through a
+            // corner. Pushing past an edge that the Mac's pointer has reached costs
+            // nothing, as HarmonyOS stops it there.
+            if let from=pointer {
                 func past(_ at:CGFloat,_ end:CGFloat)->Int { at<=0 ? -64 : at>=end ? 64 : 0 }
                 var x=Int(to.x-from.x),y=Int(to.y-from.y)
                 if x != 0 || y != 0 {
-                    x+=past(to.x,screen.width-1);y+=past(to.y,screen.height-1)
+                    x+=past(to.x,end.x);y+=past(to.y,end.y)
                     session?.send("mouse 0 \(x) \(y)")
                 }
-            } else if buttons.isEmpty {
+            } else {
                 session?.send("mouse 3 \(Int(to.x)) \(Int(to.y))")
             }
             pointer=to
@@ -131,7 +163,7 @@ struct DesktopPanel: NSViewRepresentable {
             if down { buttons.insert(i) } else if buttons.remove(i)==nil {return}
             session?.send("mouse 1 \(i) \(down ? 1:0)")
         }
-        override func rightMouseDown(with event:NSEvent){if guestMouse {button(1,true)}}
+        override func rightMouseDown(with event:NSEvent){if guestMouse {follow(event);button(1,true)}}
         override func rightMouseUp(with event:NSEvent){button(1,false)}
         override func rightMouseDragged(with event:NSEvent){mouseMoved(with:event)}
         override var acceptsFirstResponder:Bool {true}
@@ -145,7 +177,6 @@ struct DesktopPanel: NSViewRepresentable {
         }
         @objc func releaseHeld(){
             for i in Array(buttons) {button(i,false)}
-            pointer=nil
             if useMouse {NSCursor.arrow.set()}
             for code in pressed {
                 if let key=evKeys[code]{ session?.send("key \(key) 0") }
@@ -172,7 +203,7 @@ struct DesktopPanel: NSViewRepresentable {
         override func mouseDown(with event:NSEvent){
             window?.makeFirstResponder(self)
             if guestMouse {
-                if pointer==nil {follow(event)}
+                follow(event)
                 button(0,true)
                 return
             }

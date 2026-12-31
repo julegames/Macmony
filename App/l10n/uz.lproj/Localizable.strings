@@ -10,6 +10,7 @@
 "原生 · 与 Mac 屏幕一致" = "Asl · Mac ekrani bilan bir xil";
 "流畅模式（480 × 1080）" = "Ravon rejim (480 × 1080)";
 "GPU 加速" = "GPU tezlashtirish";
+"使用刘海两侧的屏幕" = "Kesik yonidagi ekrandan foydalanish";
 "允许 HarmonyOS 通过 Mac 联网" = "HarmonyOS'ga Mac tarmog'idan foydalanishga ruxsat berish";
 "本次启动允许联网。" = "Ushbu ishga tushirishda tarmoqqa ruxsat berilgan.";
 "本次启动处于离线模式，无法连接激活服务。" = "Ushbu ishga tushirish oflayn rejimda; faollashtirish xizmatlariga ulanib bo'lmaydi.";
