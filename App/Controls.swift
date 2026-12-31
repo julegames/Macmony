@@ -27,10 +27,11 @@ struct VMSettings: View {
                     ForEach([2,4,6,8],id:\.self){ Text(L("%d 核",$0)).tag($0) }
                 }
                 Picker("内存",selection:$ram){
-                    ForEach([3072,4096,6144,8192],id:\.self){ Text("\($0/1024) GiB").tag($0) }
+                    ForEach(Session.memoryChoices,id:\.self){ Text("\($0/1024) GiB").tag($0) }
                 }
                 if session.pc {
                     Picker("显示清晰度",selection:$quality) {
+                        Text("原生 · 与 Mac 屏幕一致").tag("native")
                         Text("流畅 · 最高 1440 × 720").tag("lite")
                         Text("均衡 · 最高 1600 × 1000").tag("balanced")
                         Text("高清 · 最高 2560 × 1600").tag("sharp")
@@ -47,7 +48,7 @@ struct VMSettings: View {
             Text("设置仅适用于这台虚拟机，停止后再次启动生效。").font(.callout).foregroundStyle(.secondary)
             Divider()
             HStack {
-                Button("恢复默认"){cores=Session.defaultCores(for:session.device);ram=4096;network=false;lite=true;quality="balanced";gpu=true}
+                Button("恢复默认"){cores=Session.defaultCores(for:session.device);ram=Session.defaultMemory(for:session.device);network=false;lite=true;quality="native";gpu=true}
                 Spacer()
                 Button("取消"){dismiss()}.keyboardShortcut(.cancelAction)
                 Button("保存"){session.saveSettings(cores,ram,network,lite,quality,gpu);dismiss()}.keyboardShortcut(.defaultAction)

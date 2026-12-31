@@ -34,6 +34,7 @@ FILES = {
     'data.sparse':'066e75a3040255ec76ffdad5e331210c65470ec8d8c0c36efca433b68441e43d',
 }
 DISPLAY = {'phone':(720,1620,320), 'pc':(1440,960,160)}
+NATIVE_PIXELS = 3840*2400
 
 
 def verify(archive):
@@ -108,10 +109,27 @@ def make_disk(template,path):
         os.link(disk,path)
 
 
+def native_mode(value):
+    """The Mac screen's own pixels, so that nothing is stretched, or None.
+
+    The value is the size in points and the pixels per point: 1728x1084@2.
+    """
+    match=re.fullmatch(r'(\d{3,5})x(\d{3,5})@([1-4])',value)
+    if not match:
+        return None
+    w,h,density=map(int,match.groups())
+    # Keep a 5K or 6K screen within what the display can carry at full rate.
+    scale=min(density,(NATIVE_PIXELS/(w*h))**0.5)
+    width=max(320,round(w*scale/16)*16)
+    height=max(320,round(width*h/w/2)*2)
+    # 160 dots per inch is one pixel per point, so controls keep a Mac's size.
+    return width,height,max(100,min(640,round(160*width/w)))
+
+
 def desktop_mode(value,quality="balanced"):
     # Use the active screen's logical aspect ratio. Limit software GPU load.
     try:
-        w,h=map(int,value.split('x'))
+        w,h=map(int,value.partition('@')[0].split('x'))
     except ValueError:
         return DISPLAY['pc']
     if not (320<=w<=16384 and 320<=h<=16384):
@@ -127,8 +145,13 @@ def desktop_mode(value,quality="balanced"):
     return width,height,max(100,min(280,round(height/6)))
 
 
-def display_for(device):
+def display_for(device,gpu=None):
     if device=='pc':
+        # Software rendering cannot fill this many pixels.
+        if gpu and os.getenv('MACMONY_QUALITY')=='native':
+            mode=native_mode(os.getenv('MACMONY_DESKTOP',''))
+            if mode:
+                return mode
         return desktop_mode(os.getenv('MACMONY_DESKTOP',''),os.getenv('MACMONY_QUALITY','balanced'))
     if device=='phone' and os.getenv('MACMONY_LITE')=='1':
         return 480,1080,213
@@ -174,8 +197,8 @@ def refresh_rate(gpu):
 
 
 def command(base, runtime, work, memory, cores, online=False, bundled=None, gpu=None):
-    width,height,dpi=display_for(base.name)
-    if memory not in (3072,4096,6144,8192) or cores not in (2,4,6,8):
+    width,height,dpi=display_for(base.name,gpu)
+    if memory not in (3072,4096,6144,8192,12288,16384) or cores not in (2,4,6,8):
         raise ValueError('虚拟机配置错误')
     zone=Path('/etc/localtime').resolve().as_posix().partition('/zoneinfo/')[2]
     if not zone or not all(ch.isalnum() or ch in '/_+.-' for ch in zone):
@@ -234,9 +257,11 @@ def gesture(line,width,height):
         parts=line.split()
         if len(parts)==4:
             kind,x,y=map(int,parts[1:])
-            if ((kind==0 and max(abs(x),abs(y))<=4096) or
+            # Move by pixels, a button, scroll by 1/120 clicks, move to a pixel.
+            if ((kind==0 and max(abs(x),abs(y))<=8192) or
                 (kind==1 and x in (0,1,2) and y in (0,1)) or
-                (kind==2 and abs(x)<=20 and y==0)):
+                (kind==2 and max(abs(x),abs(y))<=2400) or
+                (kind==3 and 0<=x<=width and 0<=y<=height)):
                 yield f'M {kind} {x} {y}',0
         return
     keys={'power':116,'volumeUp':115,'volumeDown':114,'back':158}
@@ -287,7 +312,6 @@ def session(base,runtime,assets,*,test_monitor=False):
     bundled=find_qemu(assets)
     if not bundled and not shutil.which('qemu-system-aarch64'):
         raise RuntimeError('未找到 QEMU，请先安装 Homebrew 的 qemu 软件包')
-    width,height,_=display_for(base.name)
     ram=int(os.getenv('MACMONY_RAM','4096'))
     cores=int(os.getenv('MACMONY_CPUS','2'))
     with (base/'.vm-lock').open('a+b') as lock,tempfile.TemporaryDirectory(prefix='macmony-',dir='/tmp') as tmp:
@@ -340,6 +364,7 @@ def session(base,runtime,assets,*,test_monitor=False):
                                 lines=(pending+data).split(b'\n')
                                 pending=lines.pop()
                                 if len(pending)>64:return
+                                width,height,_=display_for(base.name,gpu)
                                 for line in lines:
                                     for payload,delay in gesture(line.decode('ascii'),width,height):
                                         send(payload)

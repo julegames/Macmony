@@ -26,6 +26,11 @@ lines = p.read_text().splitlines()
 assert sum("oobe_page.json" in s for s in lines)==1
 lines = [s for s in lines if 'libappkit_native.z.so' not in s]
 code='\n'.join(lines)+'\n'
+# HAD-W24 has no sys_prod/etc/oobe of its own, so the page list was never
+# written there and setup waited for Huawei's activation without end.
+oobe='is_dir("/fw/sys_prod/etc/oobe")'
+assert code.count(oobe)==1
+code=code.replace(oobe,'is_dir("/fw/sys_prod/etc")')
 # The framework reads this value in thousandths. 10 schedules the check
 # every 30 ms. Give software rendering three normal intervals (9 s).
 # Use the same watchdog for all bundles, including the scene manager.

@@ -15,7 +15,7 @@ packages='meson ninja pkgconf glib pixman libslirp dtc molten-vk vulkan-headers 
 cd "$(dirname "$0")/../.."
 here=$PWD
 out=$here/build/gpu
-stamp=$(cat vm/gpu/build.sh vm/gpu/*.patch vm/gpu/probe.c vm/gpu/entitlements.plist | shasum -a 256 | cut -d' ' -f1)
+stamp=$(cat vm/gpu/build.sh vm/gpu/*.patch vm/gpu/probe.c vm/gpu/metal_reads.cpp vm/gpu/weaken.py vm/gpu/entitlements.plist | shasum -a 256 | cut -d' ' -f1)
 if [ "$(cat "$out/stamp" 2>/dev/null)" = "$stamp" ]; then exit 0; fi
 
 for name in $packages; do
@@ -81,7 +81,26 @@ cp "$work/qemu-$qemu/pc-bios/keymaps/en-us" "$stage/share/qemu/keymaps/"
 clang -O2 -Wall -I"$brew/include" vm/gpu/probe.c -o "$stage/bin/probe"
 
 # Bring along every library that is not part of macOS, and what those need.
-cp "$brew/opt/molten-vk/lib/libMoltenVK.dylib" "$stage/lib/"
+# MoltenVK is linked again with a hook in front of its shader converter, see
+# metal_reads.cpp. The hook depends on the exact version.
+molten=$(basename "$(readlink "$brew/opt/molten-vk")")
+case $molten in
+1.4.2|1.4.2_*)
+    convert=__ZN3mvk19SPIRVToMSLConverter7convertERNS_33SPIRVToMSLConversionConfigurationERNS_26SPIRVToMSLConversionResultEbbb
+    mkdir "$work/molten"
+    (cd "$work/molten" && ar x "$brew/opt/molten-vk/lib/libMoltenVK.a" && chmod u+w ./*.o)
+    ld -r -arch arm64 -platform_version macos 13.0 13.0 -alias "$convert" _macmony_convert_original \
+        "$work"/molten/*.o -o "$work/molten.o"
+    python3 vm/gpu/weaken.py "$work/molten.o" "$convert"
+    clang++ -std=c++17 -O2 -Wall -dynamiclib vm/gpu/metal_reads.cpp "$work/molten.o" \
+        -install_name @executable_path/../lib/libMoltenVK.dylib -framework Metal -framework Foundation \
+        -framework QuartzCore -framework CoreGraphics -framework IOSurface -framework IOKit -framework AppKit \
+        -o "$stage/lib/libMoltenVK.dylib"
+    strip -x "$stage/lib/libMoltenVK.dylib" 2>/dev/null ;;
+*)
+    echo "warning: MoltenVK $molten is not 1.4.2, some icons in HarmonyOS will be blank" >&2
+    cp "$brew/opt/molten-vk/lib/libMoltenVK.dylib" "$stage/lib/" ;;
+esac
 adopt() {
     otool -L "$1" | awk -v p="$brew/" 'NR>1 && index($1,p)==1 {print $1}' | while read -r dep; do
         name=${dep##*/}

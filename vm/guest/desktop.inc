@@ -1,8 +1,40 @@
 // Macmony adaptation for the PC product. Compiled in iDroidmony's guest
 // preparation translation unit. Everything written here is in its generated
 // overlay; Huawei's mounted images remain read-only.
+// Nearly all of the PC's themes, the default one included, show a video that only
+// the laptop's own decoder can play. Without it the wallpaper stays black. Each
+// theme has a still picture as well, so describe it the way the still themes are.
+static std::string macmony_still(std::string s) {
+    s=replace_all(s,"\"longTake\"","\"image\"");
+    auto key=s.find("\"supportedModes\"");
+    if(key==s.npos)return s;
+    auto first=s.find('[',key),last=s.find(']',key);
+    if(first==s.npos || last==s.npos || first>last)return s;
+    return s.erase(first+1,last-first-1);
+}
+
+static void macmony_wallpapers() {
+    using std::string;
+    static const char *const files[]={"/description.json","/home/manifest.json","/lock/manifest.json"};
+    const string themes="sys_prod/resource/themes/theme";
+    for(auto &name:list_dir("/fw/"+themes))
+        for(auto file:files)amend(themes+"/"+name+file,macmony_still);
+    // The theme in use is a copy that HarmonyOS made when it was chosen.
+    const string used=ROOT "/data/service/el1/public/themes";
+    for(auto &user:list_dir(used))
+        for(auto side:{"/a/system","/b/system"})
+            for(auto file:files) {
+                const string path=used+"/"+user+side+file,text=read_file(path),still=macmony_still(text);
+                struct stat info;
+                if(text==still || stat(path.c_str(),&info))continue;
+                if(!write_file(path,still,info.st_mode&0777) || chown(path.c_str(),info.st_uid,info.st_gid))
+                    say("%s: %s",path.c_str(),strerror(errno));
+            }
+}
+
 static void macmony_pc_drivers() {
     using std::string;
+    macmony_wallpapers();
     const string directory = "vendor/etc/vulkan/icd.d";
     const auto icd=read_file("/g/files/"+directory+"/vulkan_driver_v200.json");
     if(!icd.empty()) {

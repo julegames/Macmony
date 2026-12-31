@@ -443,12 +443,28 @@ class DesktopModeTests(unittest.TestCase):
             self.assertEqual((x%16,y%2),(0,0))
             self.assertTrue(100<=dpi<=280)
 
+    def test_native_desktop(self):
+        import os
+        from unittest.mock import patch
+        from harmony_guest import native_mode, display_for, NATIVE_PIXELS
+        self.assertEqual(native_mode('1728x1084@2'),(3456,2168,320))
+        self.assertEqual(native_mode('1920x1080@1'),(1920,1080,160))
+        for raw in ('','1728x1084','1728x1084@9','0x0@2'):
+            self.assertIsNone(native_mode(raw))
+        width,height,dpi=native_mode('3200x1800@2')
+        self.assertLess(width*height,NATIVE_PIXELS*1.01)
+        self.assertLess(abs(width/height-16/9),0.01)
+        with patch.dict(os.environ,{'MACMONY_QUALITY':'native','MACMONY_DESKTOP':'1728x1084@2'}):
+            self.assertEqual(display_for('pc',True),(3456,2168,320))
+            # Software rendering could not keep up with that many pixels.
+            self.assertLessEqual(display_for('pc',False)[0],1600)
+
     def test_modes_and_mouse(self):
         from harmony_guest import desktop_mode, gesture
         modes=[desktop_mode('1470x923',m) for m in ('lite','balanced','sharp')]
         self.assertLess(modes[0][0],modes[1][0])
         self.assertLess(modes[1][0],modes[2][0])
-        for line in ['mouse 0 9 -5','mouse 1 0 1','mouse 1 0 0','mouse 2 -1 0']:
+        for line in ['mouse 0 9 -5','mouse 1 0 1','mouse 1 0 0','mouse 2 -120 0','mouse 2 0 7','mouse 3 1920 0']:
             self.assertEqual(list(gesture(line,1920,1200)),[('M '+line[6:],0)])
-        for line in ['mouse 0 8000 1','mouse 1 3 1','mouse 2 60 0','mouse 3 1 1']:
+        for line in ['mouse 0 9000 1','mouse 1 3 1','mouse 2 2401 0','mouse 3 1921 1','mouse 3 -1 1','mouse 4 1 1']:
             self.assertFalse(list(gesture(line,1920,1200)))

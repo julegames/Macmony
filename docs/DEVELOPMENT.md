@@ -41,6 +41,32 @@ open build/Macmony.app
 
 兼容层的 Binder 会先发完一条消息里的所有文件句柄，接收方才能开始读取，而 Linux 默认每个数据报 socket 只排队 10 个。电脑桌面图层多，一次回复的 fence 超过 10 个时双方互相等待，画面一直是黑的。启动参数 `sysctl.net.unix.max_dgram_qlen=2400` 解决这个问题，软件渲染也需要它。`tlb_keeps` 告诉客体内核 TLB 不会在切换 ASID 时清空，HVF 下两种渲染方式都要设置。
 
+### 电脑首次设置停在「正在激活」
+
+联网页之后，向导会打开 `activation_lock` 页面等待华为服务器，虚拟机无法完成。上游只在固件自带 `sys_prod/etc/oobe` 目录时才写入跳过这些页面的 `oobe_page.json`，而 HAD-W24 没有这个目录。`vm/guest/build-host.sh` 把条件改为 `sys_prod/etc`，电脑和手机使用同一份页面列表。
+
+### 图标空白的原因
+
+华为的绘图引擎在同一个渲染通道里，一边写入颜色附件，一边用 subpass input 读取它来计算路径。MoltenVK 1.4.2 把这种读取转换成普通纹理，读到的是旧内容，图标因此空白。`virglrenderer.patch` 在创建管线时标记这些着色器，`metal_reads.cpp` 链接在 MoltenVK 的着色器转换函数之前，只为它们启用 Metal 的 framebuffer fetch。
+
+`metal_reads.cpp` 依赖 MoltenVK 1.4.2 的内部结构偏移。使用其他版本时，`build.sh` 会给出警告并使用未修改的库，图标会再次空白。升级 MoltenVK 时必须重新核对这些偏移。
+
+### 原生分辨率、鼠标和滚动
+
+「原生」清晰度让客体使用 Mac 屏幕的实际像素，密度为每点 160 dpi，所以画面不拉伸，控件大小与 Mac 一致。它只在 GPU 加速时生效，软件渲染改用「均衡」。
+
+`vm/guest/pointer.py` 中的鼠标消息：
+
+- `M 0 x y`：移动若干像素。HarmonyOS 会按速度放大鼠标位移，所以每次移动前先发送两个相互抵消的小位移，使倍率固定。
+- `M 3 x y`：把指针放到指定像素。
+- `M 2 y x`：滚动，120 为滚轮的一格。libinput 会忽略滚轮的前半格，因此鼠标通过 quirks 声明为 scroll point，并设置 `MOUSE_DPI`。
+
+设备节点用 `mkfifo` 一次建好权限。权限的末几位表示设备类型，若先创建再修改，HarmonyOS 有时会认不出鼠标。
+
+### 壁纸全黑的原因
+
+电脑的主题几乎都用视频做壁纸，默认主题也是，而且只能由电脑自带的硬件解码器播放。虚拟机没有它，壁纸就一直是黑色。每个主题都带有静态图片，所以 `desktop.inc` 把主题描述改成静态主题的写法。HarmonyOS 会把正在使用的主题复制到 `/data/service/el1/public/themes`，已有的数据盘在下次启动时一并修正。
+
 ### 120 Hz 显示
 
 QEMU 的 VNC 每 30 毫秒才刷新一次，并且每发送一小段就移动整幅剩余画面，实测只有约 31 帧。内置 QEMU 增加了 `shm-display` 设备（`qemu.patch` 中的 `ui/shm-display.c`）：客体更新画面后立即把变化的行写入共享内存，经本地 socket 通知应用。`App/Screen.swift` 把画面转成 IOSurface 直接交给图层，不再为每帧重建界面。

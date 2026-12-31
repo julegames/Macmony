@@ -72,7 +72,10 @@ struct DesktopPanel: NSViewRepresentable {
             }
             return super.performKeyEquivalent(with:event)
         }
-        private var fraction=CGPoint.zero
+        // Where HarmonyOS has its pointer, in its own pixels. Unknown until placed.
+        private var pointer:CGPoint?
+        private var scrolled=CGPoint.zero
+        private var lastMove:TimeInterval=0
         // The guest draws its own pointer; hide only the Mac pointer while it is in use.
         private static let invisible=NSCursor(image:NSImage(size:NSSize(width:16,height:16)),hotSpot:.zero)
         var useMouse=false { didSet {
@@ -99,11 +102,30 @@ struct DesktopPanel: NSViewRepresentable {
         override func mouseMoved(with event:NSEvent) {
             guard guestMouse,window?.isKeyWindow==true else {return}
             Self.invisible.set()
-            fraction.x+=event.deltaX
-            fraction.y+=event.deltaY
-            let x=Int(fraction.x),y=Int(fraction.y)
-            fraction.x-=CGFloat(x);fraction.y-=CGFloat(y)
-            if x != 0 || y != 0 {session?.send("mouse 0 \(x) \(y)")}
+            follow(event)
+        }
+        // Keep the pointer in HarmonyOS under the Mac's own.
+        private func follow(_ event:NSEvent) {
+            guard bounds.width>0,bounds.height>0,let screen=session?.screenSize else {return}
+            let p=convert(event.locationInWindow,from:nil)
+            let to=CGPoint(x:(max(0,min(1,p.x/bounds.width))*(screen.width-1)).rounded(),
+                           y:(max(0,min(1,p.y/bounds.height))*(screen.height-1)).rounded())
+            // Its movements come out a few percent short. Place it exactly when the
+            // hand starts to move again, where the correction is not seen, and push
+            // past an edge that the Mac's pointer has reached.
+            let rested=event.timestamp-lastMove>0.4
+            lastMove=event.timestamp
+            if let from=pointer, !(rested && buttons.isEmpty) {
+                func past(_ at:CGFloat,_ end:CGFloat)->Int { at<=0 ? -64 : at>=end ? 64 : 0 }
+                var x=Int(to.x-from.x),y=Int(to.y-from.y)
+                if x != 0 || y != 0 {
+                    x+=past(to.x,screen.width-1);y+=past(to.y,screen.height-1)
+                    session?.send("mouse 0 \(x) \(y)")
+                }
+            } else if buttons.isEmpty {
+                session?.send("mouse 3 \(Int(to.x)) \(Int(to.y))")
+            }
+            pointer=to
         }
         private func button(_ i:Int,_ down:Bool) {
             if down { buttons.insert(i) } else if buttons.remove(i)==nil {return}
@@ -123,6 +145,7 @@ struct DesktopPanel: NSViewRepresentable {
         }
         @objc func releaseHeld(){
             for i in Array(buttons) {button(i,false)}
+            pointer=nil
             if useMouse {NSCursor.arrow.set()}
             for code in pressed {
                 if let key=evKeys[code]{ session?.send("key \(key) 0") }
@@ -148,7 +171,11 @@ struct DesktopPanel: NSViewRepresentable {
         }
         override func mouseDown(with event:NSEvent){
             window?.makeFirstResponder(self)
-            if guestMouse {button(0,true);return}
+            if guestMouse {
+                if pointer==nil {follow(event)}
+                button(0,true)
+                return
+            }
             active=true
             contact(event)
         }
@@ -156,9 +183,17 @@ struct DesktopPanel: NSViewRepresentable {
         override func mouseUp(with event:NSEvent){button(0,false);if active {session?.send("lift");active=false}}
         override func scrollWheel(with event:NSEvent){
             if guestMouse {
-                guard abs(event.scrollingDeltaY)>0,event.timestamp-lastScroll>0.03 else {return}
-                lastScroll=event.timestamp
-                session?.send("mouse 2 \(event.scrollingDeltaY>0 ? 1 : -1) 0")
+                // HarmonyOS scrolls half a point per step. macOS sends the momentum
+                // after the fingers have left the trackpad, too.
+                let unit:CGFloat=event.hasPreciseScrollingDeltas ? 1.9 : 40
+                scrolled.x-=event.scrollingDeltaX*unit
+                scrolled.y+=event.scrollingDeltaY*unit
+                // It rounds very small steps away.
+                let last=event.phase == .ended || event.momentumPhase == .ended
+                let y=abs(scrolled.y)>=3 || last ? Int(max(-2400,min(2400,scrolled.y))) : 0
+                let x=abs(scrolled.x)>=3 || last ? Int(max(-2400,min(2400,scrolled.x))) : 0
+                scrolled.y-=CGFloat(y);scrolled.x-=CGFloat(x)
+                if x != 0 || y != 0 {session?.send("mouse 2 \(y) \(x)")}
                 return
             }
             guard !active,abs(event.scrollingDeltaY)>0, event.timestamp-lastScroll>0.17,

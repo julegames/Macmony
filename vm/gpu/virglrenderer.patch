@@ -1,8 +1,7 @@
-diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
-index 2ea5898..f62b435 100644
+diff -ruN a/src/venus/vkr_context.c b/src/venus/vkr_context.c
 --- a/src/venus/vkr_context.c
 +++ b/src/venus/vkr_context.c
-@@ -337,6 +337,15 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+@@ -337,6 +337,15 @@
      * - vkGetMemoryFdPropertiesKHR for dma_buf fd properties query
      */
     int res_fd = -1;
@@ -18,7 +17,7 @@ index 2ea5898..f62b435 100644
     if (mem->might_export) {
        res_fd = os_dupfd_cloexec(blob.u.fd);
        if (res_fd < 0) {
-@@ -369,7 +378,8 @@ vkr_context_create_resource(struct vkr_context *ctx,
+@@ -369,7 +378,8 @@
     /* blob_id == 0 does not refer to an existing VkDeviceMemory, but implies a shm
      * allocation. It is logically contiguous and it can be exported.
      */
@@ -28,7 +27,7 @@ index 2ea5898..f62b435 100644
        return vkr_context_create_resource_from_shm(ctx, res_id, blob_size, out_blob);
  
     return vkr_context_create_resource_from_device_memory(ctx, res_id, blob_id, blob_size,
-@@ -383,8 +393,13 @@ vkr_context_import_resource(struct vkr_context *ctx,
+@@ -383,8 +393,13 @@
                              int fd,
                              uint64_t size)
  {
@@ -44,8 +43,7 @@ index 2ea5898..f62b435 100644
  
     return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL);
  }
-diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
-index 1c460fd..b56c733 100644
+diff -ruN a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
 @@ -5,6 +5,11 @@
@@ -60,7 +58,7 @@ index 1c460fd..b56c733 100644
  #include <math.h>
  
  #include "venus-protocol/vn_protocol_renderer_transport.h"
-@@ -274,6 +279,36 @@ vkr_shm_alloc(uint64_t size)
+@@ -274,6 +279,36 @@
     return shm;
  }
  
@@ -97,7 +95,7 @@ index 1c460fd..b56c733 100644
  static void
  vkr_shm_free(struct vkr_shm *shm)
  {
-@@ -281,7 +316,8 @@ vkr_shm_free(struct vkr_shm *shm)
+@@ -281,7 +316,8 @@
        return;
  
     munmap(shm->ptr, shm->size);
@@ -107,7 +105,7 @@ index 1c460fd..b56c733 100644
     free(shm);
  }
  
-@@ -304,16 +340,50 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+@@ -304,16 +340,50 @@
     /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
     VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
     VkImportMemoryResourceInfoMESA *res_info = NULL;
@@ -145,7 +143,8 @@ index 1c460fd..b56c733 100644
 +         };
 +         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_host_import;
 +         alloc_info->allocationSize = shm->size;
-+
+ 
+-      prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
 +         /* The host has no fd handle types to be asked for. */
 +         VkBaseInStructure *prev_of_export = vkr_find_prev_struct(
 +            alloc_info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
@@ -156,14 +155,13 @@ index 1c460fd..b56c733 100644
 +            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
 +            return;
 +         }
- 
--      prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
++
 +         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
 +      }
     }
  
     VkExportMemoryAllocateInfo *export_info =
-@@ -338,9 +408,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+@@ -338,9 +408,7 @@
     uint32_t valid_fd_types = 0;
     int udmabuf_fd = -1;
     void *gbm_bo = NULL;
@@ -173,7 +171,7 @@ index 1c460fd..b56c733 100644
  
     /* Importing host memory is the only way this host can hand memory out as an
      * fd, so it has to cover everything the guest may want an fd for: host
-@@ -564,6 +632,26 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
+@@ -564,6 +632,26 @@
        return;
     }
  
@@ -200,7 +198,7 @@ index 1c460fd..b56c733 100644
     if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
        args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
        return;
-@@ -653,6 +741,10 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+@@ -653,6 +741,10 @@
     }
  
     if (mem->shm) {
@@ -211,11 +209,10 @@ index 1c460fd..b56c733 100644
        mem->exported = true;
        *out_blob = (struct virgl_context_blob){
           .type = VIRGL_RESOURCE_FD_SHM,
-diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
-index c9d9964..4de07fa 100644
+diff -ruN a/src/venus/vkr_image.c b/src/venus/vkr_image.c
 --- a/src/venus/vkr_image.c
 +++ b/src/venus/vkr_image.c
-@@ -21,6 +21,37 @@ vkr_image_fix_create_info(struct vkr_device *dev, VkImageCreateInfo *pCreateInfo
+@@ -21,6 +21,37 @@
        ext_create_info->handleTypes &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
  }
  
@@ -253,7 +250,7 @@ index c9d9964..4de07fa 100644
  static VkResult
  vkr_image_fix_drm_format(struct vkr_device *dev,
                           VkImageCreateInfo *pCreateInfo)
-@@ -74,6 +105,8 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+@@ -74,6 +105,8 @@
        }
     }
  
@@ -262,7 +259,7 @@ index c9d9964..4de07fa 100644
     /* XXX If VkExternalMemoryImageCreateInfo is chained by the app, all is
      * good.  If it is not chained, we might still bind an external memory to
      * the image, because vkr_dispatch_vkAllocateMemory makes any HOST_VISIBLE
-@@ -290,6 +323,7 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+@@ -290,6 +323,7 @@
     struct vn_device_proc_table *vk = &dev->proc_table;
  
     vkr_image_fix_create_info(dev, (VkImageCreateInfo *)args->pInfo->pCreateInfo);
@@ -270,11 +267,10 @@ index c9d9964..4de07fa 100644
  
     vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
     vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
-diff --git a/src/venus/vkr_library.c b/src/venus/vkr_library.c
-index dc1f42c..630b861 100644
+diff -ruN a/src/venus/vkr_library.c b/src/venus/vkr_library.c
 --- a/src/venus/vkr_library.c
 +++ b/src/venus/vkr_library.c
-@@ -43,7 +43,11 @@ vkr_library_load(struct vulkan_library *lib)
+@@ -43,7 +43,11 @@
        return true;
  
  #ifdef __APPLE__
@@ -287,19 +283,20 @@ index dc1f42c..630b861 100644
     if (lib->handle == NULL)
        lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
     if (lib->handle == NULL)
-diff --git a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
-index 76709b9..d236c31 100644
+diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
 --- a/src/venus/vkr_pipeline.c
 +++ b/src/venus/vkr_pipeline.c
-@@ -7,6 +7,43 @@
+@@ -6,8 +6,123 @@
+ #include "vkr_pipeline.h"
  
  #include "vkr_pipeline_gen.h"
++#include "vkr_render_pass.h"
  
 +/* HarmonyOS' shaders decorate some types with an ArrayStride of zero, which SPIR-V
 + * does not allow and stricter compilers reject. Turn such a decoration into no-ops
 + * of the same length, so that nothing has to be moved.
 + */
-+static void
+ static void
 +vkr_shader_drop_zero_strides(const VkShaderModuleCreateInfo *info)
 +{
 +   enum { MAGIC = 0x07230203, OP_NOP = 0, OP_FUNCTION = 54, OP_DECORATE = 71, ARRAY_STRIDE = 6 };
@@ -332,44 +329,241 @@ index 76709b9..d236c31 100644
 +      vkr_shader_drop_zero_strides(info);
 +}
 +
- static void
++/* Reading a color attachment while drawing to it needs help from our MoltenVK.
++ * It looks for this mark on InputAttachmentIndex, see vm/gpu/metal_reads.cpp.
++ */
++#define VKR_READS_MARK 0x4d430000u
++
++/* Go through the shader's subpass inputs. Without reads, only tell whether there
++ * are any. With reads, number them after the color attachments and mark them,
++ * but only when every one of them is a color attachment.
++ */
++static bool
++vkr_shader_subpass_inputs(uint32_t *words, size_t count, const uint8_t *reads)
++{
++   enum { MAGIC = 0x07230203, OP_FUNCTION = 54, OP_DECORATE = 71, INPUT_INDEX = 43 };
++   bool found = false;
++
++   if (!words || count < 5 || words[0] != MAGIC)
++      return false;
++
++   for (int write = 0; write <= (reads ? 1 : 0); write++) {
++      for (size_t i = 5; i < count;) {
++         const uint32_t len = words[i] >> 16;
++         const uint32_t op = words[i] & 0xffff;
++         if (!len || len > count - i || op == OP_FUNCTION)
++            break;
++         if (op == OP_DECORATE && len == 4 && words[i + 2] == INPUT_INDEX) {
++            const uint32_t index = words[i + 3];
++            found = true;
++            if (write)
++               words[i + 3] = VKR_READS_MARK | (reads[index] - 1u);
++            else if (reads && (index >= VKR_READS_INPUTS || !reads[index]))
++               return false;
++         }
++         i += len;
++      }
++      if (!found)
++         return false;
++   }
++   return true;
++}
++
++/* Point the stage at a marked copy of its shader. The caller frees the result. */
++static struct vkr_shader_module *
++vkr_shader_mark_reads(struct vkr_device *dev,
++                      const VkGraphicsPipelineCreateInfo *info,
++                      VkPipelineShaderStageCreateInfo *stage)
++{
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   const struct vkr_render_pass *pass = vkr_render_pass_from_handle(info->renderPass);
++   const struct vkr_shader_module *module = vkr_shader_module_from_handle(stage->module);
++
++   if (stage->stage != VK_SHADER_STAGE_FRAGMENT_BIT || !pass || !module ||
++       !module->input_code_size || info->subpass >= VKR_READS_SUBPASSES)
++      return NULL;
++
++   struct vkr_shader_module *copy = calloc(1, sizeof(*copy) + module->input_code_size);
++   if (!copy)
++      return NULL;
++   copy->base = module->base;
++   memcpy(copy->input_code, module->input_code, module->input_code_size);
++
++   const VkShaderModuleCreateInfo marked = {
++      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++      .codeSize = module->input_code_size,
++      .pCode = copy->input_code,
++   };
++   if (!vkr_shader_subpass_inputs(copy->input_code, module->input_code_size / 4,
++                                  pass->reads[info->subpass]) ||
++       vk->CreateShaderModule(dev->base.handle.device, &marked, NULL,
++                              &copy->base.handle.shader_module) != VK_SUCCESS) {
++      free(copy);
++      return NULL;
++   }
++
++   stage->module = (VkShaderModule)(uintptr_t)copy;
++   return copy;
++}
++
++static void
  vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCreateShaderModule *args)
-@@ -41,6 +78,7 @@ vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
+ {
+@@ -41,7 +156,29 @@
        return;
     }
  
+-   vkr_shader_module_create_and_add(dispatch->data, args);
 +   vkr_shader_drop_zero_strides(args->pCreateInfo);
-    vkr_shader_module_create_and_add(dispatch->data, args);
++
++   const size_t size = args->pCreateInfo->codeSize;
++   if (!vkr_shader_subpass_inputs((uint32_t *)args->pCreateInfo->pCode, size / 4, NULL)) {
++      vkr_shader_module_create_and_add(dispatch->data, args);
++      return;
++   }
++
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_shader_module *module =
++      vkr_context_alloc_object(ctx, sizeof(*module) + size, VK_OBJECT_TYPE_SHADER_MODULE,
++                               args->pShaderModule);
++   if (!module) {
++      args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++      return;
++   }
++   module->input_code_size = size;
++   memcpy(module->input_code, args->pCreateInfo->pCode, size);
++   if (vkr_shader_module_create_driver_handle(ctx, args, module) != VK_SUCCESS) {
++      free(module);
++      return;
++   }
++   vkr_device_add_object(ctx, dev, &module->base);
  }
  
-@@ -114,6 +152,11 @@ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
+ static void
+@@ -114,7 +251,30 @@
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct object_array arr;
  
+-   if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
 +   for (uint32_t i = 0; i < args->createInfoCount; i++) {
 +      for (uint32_t j = 0; j < args->pCreateInfos[i].stageCount; j++)
 +         vkr_shader_fix_stage(&args->pCreateInfos[i].pStages[j]);
 +   }
 +
-    if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
++   /* A pipeline has one fragment shader. */
++   struct vkr_shader_module **marked = calloc(args->createInfoCount, sizeof(*marked));
++   for (uint32_t i = 0; marked && i < args->createInfoCount; i++) {
++      const VkGraphicsPipelineCreateInfo *info = &args->pCreateInfos[i];
++      for (uint32_t j = 0; j < info->stageCount && !marked[i]; j++)
++         marked[i] = vkr_shader_mark_reads(
++            dev, info, (VkPipelineShaderStageCreateInfo *)&info->pStages[j]);
++   }
++
++   const VkResult result = vkr_graphics_pipeline_create_array(ctx, args, &arr);
++   for (uint32_t i = 0; marked && i < args->createInfoCount; i++) {
++      if (marked[i]) {
++         dev->proc_table.DestroyShaderModule(
++            dev->base.handle.device, marked[i]->base.handle.shader_module, NULL);
++         free(marked[i]);
++      }
++   }
++   free(marked);
++   if (result < VK_SUCCESS)
        return;
  
-@@ -129,6 +172,9 @@ vkr_dispatch_vkCreateComputePipelines(struct vn_dispatch_context *dispatch,
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
+@@ -128,6 +288,9 @@
+    struct vkr_context *ctx = dispatch->data;
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct object_array arr;
- 
++
 +   for (uint32_t i = 0; i < args->createInfoCount; i++)
 +      vkr_shader_fix_stage(&args->pCreateInfos[i].stage);
-+
+ 
     if (vkr_compute_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
        return;
+diff -ruN a/src/venus/vkr_pipeline.h b/src/venus/vkr_pipeline.h
+--- a/src/venus/vkr_pipeline.h
++++ b/src/venus/vkr_pipeline.h
+@@ -10,6 +10,10 @@
  
-diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
-index 0b3a7e6..2c0afec 100644
+ struct vkr_shader_module {
+    struct vkr_object base;
++
++   /* The SPIR-V, kept only when the shader reads subpass inputs. */
++   size_t input_code_size;
++   uint32_t input_code[];
+ };
+ VKR_DEFINE_OBJECT_CAST(shader_module, VK_OBJECT_TYPE_SHADER_MODULE, VkShaderModule)
+ 
+diff -ruN a/src/venus/vkr_render_pass.c b/src/venus/vkr_render_pass.c
+--- a/src/venus/vkr_render_pass.c
++++ b/src/venus/vkr_render_pass.c
+@@ -7,11 +7,30 @@
+ 
+ #include "vkr_render_pass_gen.h"
+ 
++/* Note which inputs of a subpass are also its color attachments. */
++#define VKR_RENDER_PASS_NOTE_READS(pass, info)                                           \
++   do {                                                                                  \
++      for (uint32_t s = 0; s < (info)->subpassCount && s < VKR_READS_SUBPASSES; s++) {   \
++         for (uint32_t i = 0; i < (info)->pSubpasses[s].inputAttachmentCount &&          \
++                              i < VKR_READS_INPUTS; i++) {                               \
++            const uint32_t input =                                                       \
++               (info)->pSubpasses[s].pInputAttachments[i].attachment;                    \
++            for (uint32_t c = 0; c < (info)->pSubpasses[s].colorAttachmentCount; c++) {  \
++               if (input != VK_ATTACHMENT_UNUSED &&                                      \
++                   input == (info)->pSubpasses[s].pColorAttachments[c].attachment)       \
++                  (pass)->reads[s][i] = c + 1;                                           \
++            }                                                                            \
++         }                                                                               \
++      }                                                                                  \
++   } while (0)
++
+ static void
+ vkr_dispatch_vkCreateRenderPass(struct vn_dispatch_context *dispatch,
+                                 struct vn_command_vkCreateRenderPass *args)
+ {
+-   vkr_render_pass_create_and_add(dispatch->data, args);
++   struct vkr_render_pass *pass = vkr_render_pass_create_and_add(dispatch->data, args);
++   if (pass)
++      VKR_RENDER_PASS_NOTE_READS(pass, args->pCreateInfo);
+ }
+ 
+ static void
+@@ -36,6 +55,7 @@
+       free(pass);
+       return;
+    }
++   VKR_RENDER_PASS_NOTE_READS(pass, args->pCreateInfo);
+ 
+    vkr_device_add_object(ctx, dev, &pass->base);
+ }
+diff -ruN a/src/venus/vkr_render_pass.h b/src/venus/vkr_render_pass.h
+--- a/src/venus/vkr_render_pass.h
++++ b/src/venus/vkr_render_pass.h
+@@ -8,8 +8,16 @@
+ 
+ #include "vkr_common.h"
+ 
++#define VKR_READS_SUBPASSES 4
++#define VKR_READS_INPUTS 8
++
+ struct vkr_render_pass {
+    struct vkr_object base;
++
++   /* For each subpass input that the same subpass also draws to: the number of
++    * that color attachment, plus one.
++    */
++   uint8_t reads[VKR_READS_SUBPASSES][VKR_READS_INPUTS];
+ };
+ VKR_DEFINE_OBJECT_CAST(render_pass, VK_OBJECT_TYPE_RENDER_PASS, VkRenderPass)
+ 
+diff -ruN a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
 --- a/src/venus/vkr_renderer.c
 +++ b/src/venus/vkr_renderer.c
-@@ -226,7 +226,8 @@ vkr_renderer_import_resource(uint32_t ctx_id,
+@@ -226,7 +226,8 @@
     TRACE_FUNC();
  
     assert(res_id);
@@ -379,8 +573,7 @@ index 0b3a7e6..2c0afec 100644
     assert(fd >= 0);
     assert(size);
  
-diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
-index dc6b578..fd6306b 100644
+diff -ruN a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
 --- a/src/venus/vkr_ring.c
 +++ b/src/venus/vkr_ring.c
 @@ -8,6 +8,10 @@
@@ -394,7 +587,7 @@ index dc6b578..fd6306b 100644
  
  #include "venus-protocol/vn_protocol_renderer_dispatches.h"
  
-@@ -254,6 +258,9 @@ vkr_ring_thread(void *arg)
+@@ -254,6 +258,9 @@
  
     snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ring-%d", ctx->ctx_id);
     u_thread_setname(thread_name);

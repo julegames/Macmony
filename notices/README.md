@@ -9,4 +9,5 @@
 - [OpenHarmony AccessToken](https://github.com/openharmony/kernel_linux_5.10/tree/2d4c72dffe4a20fe9e3892713ce10b659a78981a/drivers/accesstokenid) 的驱动仅由内核构建脚本按需获取。来源和修改见 vm/fetch-driver.sh、vm/kernel.sh 和 vm/binder.sh。内核和驱动源码不随应用二进制分发。
 - [HarmonyMac](https://github.com/0x535a/HarmonyMac) 提供架构参考。恢复环境使用本机安装的 QEMU、dtc 和 e2fsprogs。
 - GPU 加速组件位于应用的 `Contents/Resources/gpu`：[QEMU 11.2.0](https://download.qemu.org/qemu-11.2.0.tar.xz)（GPL-2.0）和 [virglrenderer](https://github.com/utmapp/virglrenderer/tree/dd0652b13e589c4c124ea79123a3adcd85173f4f)（MIT）经过修改，补丁和构建脚本在 `Contents/Resources/Source/gpu`。同时包含 MoltenVK（Apache-2.0）、libepoxy、pixman、libslirp、GLib（LGPL-2.1）、gettext 的 libintl（LGPL-2.1）、PCRE2 和 libfdt。许可和版本见 `gpu/notices`。分发应用时需一并提供 QEMU、GLib 和 libintl 的对应源码。
+- 其中的 MoltenVK 1.4.2（Apache-2.0）经过修改：链接时加入了 `vm/gpu/metal_reads.cpp`，用于修正读取当前颜色附件的着色器。修改方法见 `vm/gpu/build.sh`。
 - 图标、机型照片与银色边框由项目作者提供。设备及系统相关商标归各自权利人所有。仓库和应用不含 HarmonyOS 固件。

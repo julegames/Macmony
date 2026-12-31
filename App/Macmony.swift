@@ -24,17 +24,29 @@ final class Session: ObservableObject {
     init(_ device:String){
         self.device=device
         let prefs=UserDefaults.standard
-        quality=prefs.string(forKey:device+".quality") ?? "balanced"
+        quality=prefs.string(forKey:device+".quality") ?? "native"
         lite=prefs.object(forKey:device+".lite") as? Bool ?? true
         network=prefs.bool(forKey:device+".network")
         gpu=prefs.object(forKey:device+".gpu") as? Bool ?? true
         cpus=prefs.integer(forKey:device+".cpus")
         memory=prefs.integer(forKey:device+".memory")
         if ![2,4,6,8].contains(cpus){ cpus=Self.defaultCores(for:device) }
-        if ![3072,4096,6144,8192].contains(memory){ memory=4096 }
+        if !Self.memoryChoices.contains(memory){ memory=Self.defaultMemory(for:device) }
     }
-    static func defaultCores(for device:String)->Int { 2 }
-    @Published var quality="balanced"
+    // The desktop drops frames with two. Take at most half of the fast cores.
+    static func defaultCores(for device:String)->Int {
+        guard device=="pc" else {return 2}
+        var fast:Int32=0,size=MemoryLayout<Int32>.size
+        sysctlbyname("hw.perflevel0.physicalcpu",&fast,&size,nil,0)
+        return fast>=12 ? 6 : fast>=8 ? 4 : 2
+    }
+    // Leave the Mac at least half of its memory.
+    static let memoryChoices=[3072,4096,6144,8192,12288,16384].filter {
+        $0<=4096 || UInt64($0)<<21<=ProcessInfo.processInfo.physicalMemory
+    }
+    // The desktop fills 4 GiB with three apps open.
+    static func defaultMemory(for device:String)->Int { device=="pc" ? memoryChoices.last! : 4096 }
+    @Published var quality="native"
     @Published var mouseAvailable=false
     @Published var desktopReady=false
     @Published var lite=true
@@ -302,7 +314,7 @@ final class Session: ObservableObject {
         if pc, let screen = (NSApp.mainWindow ?? NSApp.keyWindow)?.screen ?? NSScreen.main {
             let size=screen.frame.size
             let usableHeight=size.height-screen.safeAreaInsets.top
-            environment["MACMONY_DESKTOP"]="\(Int(size.width))x\(Int(usableHeight))"
+            environment["MACMONY_DESKTOP"]="\(Int(size.width))x\(Int(usableHeight))@\(Int(screen.backingScaleFactor))"
         }
         task.environment=environment
         controlsReady=false; guestKeys=false; feedback=""
