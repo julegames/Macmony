@@ -1,6 +1,94 @@
 import SwiftUI
 import Vision
 import UniformTypeIdentifiers
+import os
+
+/// Holds worker log output outside Session's @Published properties so live
+/// display sessions never trigger SwiftUI view invalidations on stdout traffic.
+final class LogStore: ObservableObject {
+    @Published private(set) var text = ""
+
+    private struct State {
+        var raw = ""
+        var observers = 0
+        var flushScheduled = false
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private static let maxBytes = 48_000
+
+    var isEmpty: Bool {
+        state.withLock { $0.raw.isEmpty }
+    }
+
+    func snapshot() -> String {
+        state.withLock { $0.raw }
+    }
+
+    func lastLine() -> String? {
+        let current = state.withLock { $0.raw }
+        return current.split(separator: "\n").last.map(String.init)
+    }
+
+    func reset(_ initial: String = "") {
+        let notify: Bool = state.withLock { s in
+            s.raw = initial
+            s.flushScheduled = false
+            return s.observers > 0
+        }
+        if notify {
+            DispatchQueue.main.async { self.text = initial }
+        } else {
+            DispatchQueue.main.async {
+                if !self.text.isEmpty { self.text = "" }
+            }
+        }
+    }
+
+    func append(_ chunk: String) {
+        guard !chunk.isEmpty else { return }
+        let scheduleFlush: Bool = state.withLock { s in
+            s.raw.append(chunk)
+            if s.raw.utf8.count > Self.maxBytes {
+                let utf8 = s.raw.utf8
+                var start = utf8.index(utf8.endIndex, offsetBy: -Self.maxBytes)
+                while start < utf8.endIndex && (utf8[start] & 0xC0) == 0x80 {
+                    start = utf8.index(after: start)
+                }
+                s.raw = String(decoding: utf8[start...], as: UTF8.self)
+            }
+            if s.observers > 0 && !s.flushScheduled {
+                s.flushScheduled = true
+                return true
+            }
+            return false
+        }
+        if scheduleFlush {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                guard let self else { return }
+                let latest: String? = self.state.withLock { s in
+                    s.flushScheduled = false
+                    return s.observers > 0 ? s.raw : nil
+                }
+                if let latest { self.text = latest }
+            }
+        }
+    }
+
+    func beginObserving() {
+        let current = state.withLock { s -> String in
+            s.observers += 1
+            return s.raw
+        }
+        text = current
+    }
+
+    func endObserving() {
+        state.withLock { s in
+            s.observers = max(0, s.observers - 1)
+        }
+    }
+}
 
 /// Look up a string in the current system language. Keys are the Chinese
 /// source strings; English and other translations live in App/l10n/*.lproj.
@@ -51,11 +139,21 @@ final class Session: ObservableObject {
     @Published var mouseAvailable=false
     // The shape HarmonyOS wants for the pointer, -1 for none. Unknown while it
     // draws the pointer itself.
-    var guestCursor:Int? { didSet {if guestCursor != oldValue {cursorChanged?()}} }
+    var guestCursor:Int? { didSet {if guestCursor != oldValue {notifyCursorChanged()}} }
     var cursorChanged:(()->Void)?
+    var fullScreenCursorChanged:(()->Void)?
+    func notifyCursorChanged() {
+        fullScreenCursorChanged?()
+        cursorChanged?()
+    }
     // HarmonyOS's own images for its pointer, by shape.
     private(set) var guestCursors:[Int:NSCursor]=[:]
     private var sound:GuestSound?
+    private var sharedDisplay:SharedDisplay?
+    private var activityToken:NSObjectProtocol?
+    lazy var inputChannel:InputChannel = InputChannel { [weak self] command in
+        self?.send(command)
+    }
     @Published var desktopReady=false
     @Published var lite=true
     @Published var network=false
@@ -66,11 +164,45 @@ final class Session: ObservableObject {
     @Published private(set) var sessionNetwork=false
     @Published var cpus=2
     @Published var memory=4096
-    @Published var controlsReady=false
-    @Published var guestKeys=false
+    @Published var controlsReady=false { didSet { syncPipeAccess() } }
+    @Published var guestKeys=false { didSet { syncPipeAccess() } }
     @Published var feedback=""
     private var findingBack=false
-    private var controlPipe:Pipe?
+    private var controlPipe:Pipe? { didSet { syncPipeAccess() } }
+    private let pipeQueue = DispatchQueue(label: "org.macmony.controlpipe", qos: .userInteractive)
+    private struct PipeState {
+        var pipe: Pipe?
+        var active = false
+        var activeTask: Process?
+    }
+    private let pipeState = OSAllocatedUnfairLock(initialState: PipeState())
+    private let inputSentState = OSAllocatedUnfairLock(initialState: false)
+    private func syncPipeAccess() {
+        let ready = acceptsInput && process?.isRunning == true
+        let pipe = controlPipe
+        pipeState.withLock { s in
+            s.pipe = pipe
+            s.active = ready
+        }
+    }
+    private func beginVMActivity() {
+        endVMActivity()
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .latencyCritical],
+            reason: "Macmony VM active"
+        )
+    }
+    private func endVMActivity() {
+        if let token = activityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            activityToken = nil
+        }
+    }
+    deinit {
+        sharedDisplay?.stop()
+        inputChannel.disconnect()
+        endVMActivity()
+    }
     var acceptsInput:Bool { controlsReady && (action != "preview" || guestKeys) }
     func saveSettings(_ cpu:Int,_ ram:Int,_ online:Bool,_ low:Bool,_ mode:String,_ accelerated:Bool,_ whole:Bool) {
         notch=whole
@@ -91,15 +223,24 @@ final class Session: ObservableObject {
         feedback=text
         DispatchQueue.main.asyncAfter(deadline:.now()+3) { if self.feedback==text { self.feedback="" } }
     }
-    private var inputSent=false
+    private var inputSent:Bool {
+        get { inputSentState.withLock { $0 } }
+        set { inputSentState.withLock { $0 = newValue } }
+    }
     private var firstSetup=false
     private var retryAfterShutdown=false
     private var retryUsed=false
     func send(_ command:String) {
-        guard acceptsInput, let pipe=controlPipe,process?.isRunning==true else {return}
-        inputSent=true
-        do { try pipe.fileHandleForWriting.write(contentsOf:Data((command+"\n").utf8)) }
-        catch { hint(L("按键通道已断开")) }
+        let pipe: Pipe? = pipeState.withLock { s in s.active ? s.pipe : nil }
+        guard let pipe else { return }
+        inputSent = true
+        let payload = Data((command + "\n").utf8)
+        pipeQueue.async { [weak self] in
+            do { try pipe.fileHandleForWriting.write(contentsOf: payload) }
+            catch {
+                DispatchQueue.main.async { self?.hint(L("按键通道已断开")) }
+            }
+        }
     }
     func tap(_ x:CGFloat,_ y:CGFloat) {
         guard x>=0,y>=0,x<=1,y<=1 else {return}
@@ -178,6 +319,11 @@ final class Session: ObservableObject {
         guard sound==nil,path.hasPrefix("/tmp/macmony-"),path.hasSuffix("/snd"),!path.contains(".."),process===task else {return}
         sound=try? GuestSound(path:path)
     }
+    private func connectInput(_ path:String,task:Process) {
+        guard path.hasPrefix("/tmp/macmony-"),path.hasSuffix("/inp"),!path.contains(".."),
+              pipeState.withLock({ $0.activeTask === task }) else {return}
+        inputChannel.connect(socketPath:path)
+    }
     private func keepCursor(_ shape:Int,_ path:String) {
         guard path.hasPrefix("/tmp/macmony-"),path.hasSuffix(".svg"),!path.contains(".."),
               let image=NSImage(contentsOfFile:path) else {return}
@@ -190,7 +336,7 @@ final class Session: ObservableObject {
         default: tip=NSPoint(x:20,y:20)
         }
         guestCursors[shape]=NSCursor(image:image,hotSpot:tip)
-        if shape==guestCursor {cursorChanged?()}
+        if shape==guestCursor || (guestCursor==nil && shape==0) {notifyCursorChanged()}
     }
     private func connectDisplay(_ path:String, task:Process) {
         guard !displaying, path.hasPrefix("/tmp/macmony-"), path.hasSuffix("/display.sock") || path.hasSuffix("/frames"),
@@ -207,35 +353,67 @@ final class Session: ObservableObject {
         }
         status=L("等待虚拟机画面…")
         let normal=action != "preview"
-        DispatchQueue.global(qos:.userInitiated).async {
-            do {
-                // Only one frame may wait on the UI. QEMU coalesces dirty regions
-                // until the next incremental request, including the final frame.
-                let available=DispatchSemaphore(value:1)
-                func deliver(_ picture:Any,_ size:CGSize,_ visible:Bool) {
-                    available.wait()
-                    DispatchQueue.main.async {
-                        defer {available.signal()}
-                        guard self.process === task else {return}
-                        if !self.hasPixels && visible {
-                            self.hasPixels=true
-                            if self.action != "preview" {self.status=L("已收到系统画面")}
+        if path.hasSuffix("/frames") {
+            let display = SharedDisplay(path: path)
+            let feed = self.feed
+            sharedDisplay = display
+            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+                display.run(
+                    feed: feed,
+                    shouldContinue: { [weak self] in
+                        guard let self else { return false }
+                        return task.isRunning && self.pipeState.withLock { $0.activeTask === task }
+                    },
+                    onSize: { [weak self] size in
+                        DispatchQueue.main.async {
+                            guard let self, self.process === task else { return }
+                            if self.screenSize != size { self.screenSize = size }
                         }
-                        self.trackScreen(visible,task:task)
-                        self.show(picture,size)
+                    },
+                    onVisibility: { [weak self] visible in
+                        DispatchQueue.main.async {
+                            guard let self, self.process === task else { return }
+                            if !self.hasPixels && visible {
+                                self.hasPixels = true
+                                if self.action != "preview" { self.status = L("已收到系统画面") }
+                            }
+                            self.trackScreen(visible, task: task)
+                        }
                     }
-                }
-                if path.hasSuffix("/frames") {
-                    try SharedDisplay(path:path).receive { deliver($0,CGSize(width:$0.width,height:$0.height),$1) }
-                } else {
-                    try LocalDisplay(path:path,harmonyScanout:normal).receive { image,visible in
-                        if !normal {DispatchQueue.main.async {self.screen=image}}
-                        deliver(image,CGSize(width:image.width,height:image.height),visible)
+                )
+            }
+        } else {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                var lastSize = CGSize.zero
+                var lastVisible: Bool?
+                do {
+                    try LocalDisplay(path: path, harmonyScanout: normal).receive { image, visible in
+                        let size = CGSize(width: image.width, height: image.height)
+                        self.feed.show(image)
+                        let sizeChanged = (size != lastSize)
+                        let visChanged = (visible != lastVisible)
+                        if sizeChanged { lastSize = size }
+                        if visChanged { lastVisible = visible }
+                        if !normal || sizeChanged || visChanged {
+                            DispatchQueue.main.async {
+                                guard self.process === task else { return }
+                                if !normal { self.screen = image }
+                                if sizeChanged && self.screenSize != size { self.screenSize = size }
+                                if visChanged {
+                                    if !self.hasPixels && visible {
+                                        self.hasPixels = true
+                                        if self.action != "preview" { self.status = L("已收到系统画面") }
+                                    }
+                                    self.trackScreen(visible, task: task)
+                                }
+                            }
+                        }
                     }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    if self.process === task && task.isRunning {self.status=L("显示连接已中断")}
+                } catch {
+                    DispatchQueue.main.async {
+                        if self.process === task && task.isRunning { self.status = L("显示连接已中断") }
+                    }
                 }
             }
         }
@@ -249,51 +427,67 @@ final class Session: ObservableObject {
         let eta=seconds>=3600 ? L("%d 小时 %d 分钟",seconds/3600,seconds%3600/60) : (seconds>=60 ? L("%d 分钟",seconds/60) : L("%d 秒",seconds))
         return speed+L("   ·   约剩 ")+eta
     }
-    @Published var log = ""
-    @Published var action = ""
+    let logs = LogStore()
+    @Published var action = "" { didSet { syncPipeAccess() } }
     @Published var status = ""
     @Published var progress: Double?
-    var process: Process?
+    var process: Process? { didSet { syncPipeAccess() } }
     @Published private(set) var backgroundDownload=false
     private var samples=[(time:TimeInterval,bytes:Double)]()
     private var installingSince:TimeInterval?
+    private let transferChecking = OSAllocatedUnfairLock(initialState: false)
     var running:Bool { !action.isEmpty || backgroundDownload }
     // Show transfers owned by another worker without opening a second writer.
     func refreshTransfer() {
-        guard action.isEmpty else {return}
-        let now=ProcessInfo.processInfo.systemUptime
-        let fd=open(base.appendingPathComponent("downloads/.lock").path,O_RDONLY)
-        guard fd >= 0 else { return }
-        defer { close(fd) }
-        let locked=flock(fd,LOCK_SH|LOCK_NB) != 0 && errno==EWOULDBLOCK
-        if !locked {
-            guard backgroundDownload else {return}
-            if cached && !installed {
-                if installingSince==nil {installingSince=now}
-                if now-(installingSince ?? now)<180 {
-                    if progress != nil {progress=nil;status=L("正在等待后台安装完成…")}
+        guard action.isEmpty, !displaying else {return}
+        let acquired = transferChecking.withLock { busy -> Bool in
+            if busy { return false }
+            busy = true
+            return true
+        }
+        guard acquired else { return }
+        let lockPath = base.appendingPathComponent("downloads/.lock").path
+        let wasBackground = backgroundDownload
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            defer { self?.transferChecking.withLock { $0 = false } }
+            let fd = open(lockPath, O_RDONLY)
+            guard fd >= 0 else { return }
+            let locked = flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK
+            close(fd)
+            guard locked || wasBackground else { return }
+            DispatchQueue.main.async {
+                guard let self, self.action.isEmpty else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                if !locked {
+                    guard self.backgroundDownload else { return }
+                    if self.cached && !self.installed {
+                        if self.installingSince == nil { self.installingSince = now }
+                        if now - (self.installingSince ?? now) < 180 {
+                            if self.progress != nil { self.progress = nil; self.status = L("正在等待后台安装完成…") }
+                            return
+                        }
+                    }
+                    self.installingSince = nil
+                    self.backgroundDownload = false
+                    self.samples.removeAll()
+                    self.progress = nil
+                    self.rate = -1
+                    self.status = self.installed ? L("安装完成") : (self.cached ? L("已下载") : L("下载已暂停"))
                     return
                 }
+                if !self.backgroundDownload { self.backgroundDownload = true }
+                let fraction = self.partial
+                let bytes = fraction * Double(self.size)
+                if let last = self.samples.last, bytes < last.bytes { self.samples.removeAll() }
+                self.samples.append((now, bytes))
+                while self.samples.count > 1, now - self.samples[1].time >= 60 { self.samples.removeFirst() }
+                if let first = self.samples.first, now > first.time, bytes > first.bytes || now - first.time >= 60 {
+                    self.rate = (bytes - first.bytes) / (now - first.time)
+                }
+                self.progress = fraction
+                self.status = String(format: L("后台下载  %.2f / %.2f GB"), bytes / 1e9, Double(self.size) / 1e9)
             }
-            installingSince=nil
-            backgroundDownload=false
-            samples.removeAll()
-            progress=nil
-            rate = -1
-            status=installed ? L("安装完成") : (cached ? L("已下载") : L("下载已暂停"))
-            return
         }
-        if !backgroundDownload {backgroundDownload=true}
-        let fraction=partial
-        let bytes=fraction*Double(size)
-        if let last=samples.last,bytes<last.bytes {samples.removeAll()}
-        samples.append((now,bytes))
-        while samples.count>1,now-samples[1].time>=60 { samples.removeFirst() }
-        if let first=samples.first,now>first.time,bytes>first.bytes || now-first.time>=60 {
-            rate=(bytes-first.bytes)/(now-first.time)
-        }
-        progress=fraction
-        status=String(format:L("后台下载  %.2f / %.2f GB"),bytes/1e9,Double(size)/1e9)
     }
     var pc:Bool { device == "pc" }
     var base:URL { home.appendingPathComponent("devices/\(device)") }
@@ -319,9 +513,9 @@ final class Session: ObservableObject {
         var args = [mode,device]
         if mode=="run" {
             args += [assets.appendingPathComponent("msh").path,command]
-            log += "$ " + command + "\n"
+            logs.append("$ " + command + "\n")
         } else {
-            log = ""
+            logs.reset()
             if mode != "prepare" { args.append(assets.path) }
             if let zip { args.append(zip.path) }
         }
@@ -358,8 +552,12 @@ final class Session: ObservableObject {
             try task.run()
         } catch { status = error.localizedDescription; return }
         process = task
+        pipeState.withLock { $0.activeTask = task }
         action = mode
-        DispatchQueue.global().async {
+        if ["boot", "install", "preview"].contains(mode) {
+            beginVMActivity()
+        }
+        DispatchQueue.global(qos: .userInteractive).async {
             let reader = pipe.fileHandleForReading
             var buffer = Data()
             while true {
@@ -371,79 +569,123 @@ final class Session: ObservableObject {
                 else { continue }
                 let chunk = String(decoding:buffer[..<end],as:UTF8.self)
                 buffer.removeSubrange(..<end)
-                DispatchQueue.main.async {
-                    self.log = String((self.log+chunk).suffix(48000))
-                    for line in chunk.split(separator:"\n") {
-                        let parts = line.split(separator:" ")
-                        if parts.first=="@download", parts.count>=3, let n=Double(parts[1]),let total=Double(parts[2]) {
-                            self.progress=n/total
-                            self.rate = parts.count>3 ? Double(parts[3]) ?? -1 : -1
-                            self.status=String(format:L("正在下载   %.2f / %.2f GB"),n/1e9,total/1e9)
-                        } else if line.hasPrefix("@frames ") {
-                            self.connectDisplay(String(line.dropFirst(8)),task:task)
-                        } else if line.hasPrefix("@screen ") {
-                            self.connectDisplay(String(line.dropFirst(8)),task:task)
-                        } else if line.hasPrefix("@sound ") {
-                            self.connectSound(String(line.dropFirst(7)),task:task)
-                        } else if line.hasPrefix("@shape "), parts.count==3, let shape=Int(parts[1]) {
-                            self.keepCursor(shape,String(parts[2]))
-                        } else if line.hasPrefix("@guest ") {
-                            let phase = String(line.dropFirst(7))
-                            if phase=="pointer ready" {self.mouseAvailable=true}
-                            if phase.hasPrefix("cursor ") {self.guestCursor=Int(phase.dropFirst(7))}
-                            if phase=="state preparing" {self.status=L("正在挂载华为固件…")}
-                            if phase=="state starting" {self.status=L("正在启动 HarmonyOS…")}
-                            if phase=="state running" {
-                                self.desktopReady=true
-                                self.status="HarmonyOS · "+self.model
-                                // A fresh PC installation can leave the display black after
-                                // bootanimation exits. Retry only an untouched first boot.
-                                if self.pc && self.firstSetup && !self.retryUsed {
-                                    DispatchQueue.main.asyncAfter(deadline:.now()+40) {
-                                        guard self.process === task,task.isRunning,self.controlsReady,
-                                              self.waitingForDisplay,!self.inputSent,
-                                              let since=self.blackSince,
-                                              ProcessInfo.processInfo.systemUptime-since>30 else {return}
-                                        self.stop()
-                                        self.retryAfterShutdown=true
-                                        self.status=L("首次开机未出画面，正在重启电脑…")
+
+                var logAppend = ""
+                var latestCursor: Int?
+                var hasCursorUpdate = false
+                var mainLines: [String] = []
+
+                for sub in chunk.split(separator: "\n", omittingEmptySubsequences: false) {
+                    guard !sub.isEmpty else { continue }
+                    // Filter high-frequency control lines out of LogStore so they never churn UI or buffers.
+                    if sub.hasPrefix("@guest cursor ") {
+                        if let parsed = Int(sub.dropFirst(14).trimmingCharacters(in: .whitespacesAndNewlines)) {
+                            latestCursor = parsed
+                            hasCursorUpdate = true
+                        }
+                        continue
+                    }
+                    if sub.hasPrefix("@guest frames ") {
+                        continue
+                    }
+                    if sub.hasPrefix("@input ") {
+                        self.connectInput(String(sub.dropFirst(7)), task: task)
+                        continue
+                    }
+                    logAppend.append(contentsOf: sub)
+                    logAppend.append("\n")
+
+                    if sub.hasPrefix("@") || sub.hasPrefix("正在") ||
+                       sub.contains("Macmony:") || sub.contains("SAMGR: insert SA:") ||
+                       sub.contains("ProcessCriticalProcessFault") {
+                        mainLines.append(String(sub))
+                    }
+                }
+
+                if !logAppend.isEmpty {
+                    self.logs.append(logAppend)
+                }
+
+                if hasCursorUpdate || !mainLines.isEmpty {
+                    let cursorValue = latestCursor
+                    let sendCursor = hasCursorUpdate
+                    let linesToHandle = mainLines
+                    DispatchQueue.main.async {
+                        guard self.process === task else { return }
+                        if sendCursor {
+                            self.guestCursor = cursorValue
+                        }
+                        for line in linesToHandle {
+                            let parts = line.split(separator:" ")
+                            if parts.first=="@download", parts.count>=3, let n=Double(parts[1]),let total=Double(parts[2]) {
+                                self.progress=n/total
+                                self.rate = parts.count>3 ? Double(parts[3]) ?? -1 : -1
+                                self.status=String(format:L("正在下载   %.2f / %.2f GB"),n/1e9,total/1e9)
+                            } else if line.hasPrefix("@frames ") {
+                                self.connectDisplay(String(line.dropFirst(8)),task:task)
+                            } else if line.hasPrefix("@screen ") {
+                                self.connectDisplay(String(line.dropFirst(8)),task:task)
+                            } else if line.hasPrefix("@sound ") {
+                                self.connectSound(String(line.dropFirst(7)),task:task)
+                            } else if line.hasPrefix("@shape "), parts.count==3, let shape=Int(parts[1]) {
+                                self.keepCursor(shape,String(parts[2]))
+                            } else if line.hasPrefix("@guest ") {
+                                let phase = String(line.dropFirst(7))
+                                if phase=="pointer ready" {self.mouseAvailable=true}
+                                if phase=="state preparing" {self.status=L("正在挂载华为固件…")}
+                                if phase=="state starting" {self.status=L("正在启动 HarmonyOS…")}
+                                if phase=="state running" {
+                                    self.desktopReady=true
+                                    self.status="HarmonyOS · "+self.model
+                                    // A fresh PC installation can leave the display black after
+                                    // bootanimation exits. Retry only an untouched first boot.
+                                    if self.pc && self.firstSetup && !self.retryUsed {
+                                        DispatchQueue.main.asyncAfter(deadline:.now()+40) {
+                                            guard self.process === task,task.isRunning,self.controlsReady,
+                                                  self.waitingForDisplay,!self.inputSent,
+                                                  let since=self.blackSince,
+                                                  ProcessInfo.processInfo.systemUptime-since>30 else {return}
+                                            self.stop()
+                                            self.retryAfterShutdown=true
+                                            self.status=L("首次开机未出画面，正在重启电脑…")
+                                        }
                                     }
                                 }
+                                if phase=="asleep 1" {self.waitingForDisplay=false; self.status=L("已息屏 · 按电源键唤醒")}
+                                if phase=="reveal" {self.status=L("首次设置还未显示，正在等待系统响应…")}
+                                if phase=="stalled" {self.status=L("启动时间较长，可停止后重试或调整处理器核心数")}
+                                if phase=="asleep 0" && self.status.hasPrefix(L("已息屏")) {self.status="HarmonyOS · "+self.model}
+                                if phase=="state stopping" {self.status=L("正在关闭系统…")}
+                                if phase.hasPrefix("error ") {self.status=String(phase.dropFirst(6))}
+                                if phase.hasPrefix("again ") {self.status=L("系统正在重试，请查看日志")}
+                                if parts.count==4 && parts[1]=="apps" {
+                                    if parts[2]=="0" { self.firstSetup=true }
+                                    self.status=L("正在准备系统应用 · 已安装 %d 个",Int(parts[2]) ?? 0)
+                                }
+                            } else if line=="@controls ready" {
+                                self.controlsReady=true
+                            } else if line.hasPrefix("@controls error") {
+                                self.controlsReady=false
+                                self.hint(L("按键通道不可用"))
+                            } else if line.hasPrefix("@inputError") {
+                                self.hint(String(line.dropFirst(12)))
+                            } else if line.contains("Macmony: keyboard connected") {
+                                self.guestKeys=true
+                                self.status=L("系统恢复 · 音量键选择，电源键确认")
+                            } else if line.contains("Macmony: live display connected") {
+                                self.status=L("正在连接虚拟键盘…")
+                            } else if line.contains("Macmony: no Virtio keyboard") {
+                                self.status=L("未找到虚拟键盘，请检查内核的 Virtio Input 支持")
+                            } else if line.contains("SAMGR: insert SA:") && self.action != "preview" {
+                                if !self.waitingForFrame && !self.hasPixels {self.status=L("鸿蒙服务注册中，等待图形输出")}
+                            } else if line.contains("ProcessCriticalProcessFault") {
+                                self.status=L("关键服务退出，请查看运行日志")
+                            } else if line.contains("Macmony: entering /bin/init") {
+                                self.status=L("正在执行系统 init…")
+                            } else if line.hasPrefix("正在") {
+                                self.status=String(line)
+                                self.progress=nil
                             }
-                            if phase=="asleep 1" {self.waitingForDisplay=false; self.status=L("已息屏 · 按电源键唤醒")}
-                            if phase=="reveal" {self.status=L("首次设置还未显示，正在等待系统响应…")}
-                            if phase=="stalled" {self.status=L("启动时间较长，可停止后重试或调整处理器核心数")}
-                            if phase=="asleep 0" && self.status.hasPrefix(L("已息屏")) {self.status="HarmonyOS · "+self.model}
-                            if phase=="state stopping" {self.status=L("正在关闭系统…")}
-                            if phase.hasPrefix("error ") {self.status=String(phase.dropFirst(6))}
-                            if phase.hasPrefix("again ") {self.status=L("系统正在重试，请查看日志")}
-                            if parts.count==4 && parts[1]=="apps" {
-                                if parts[2]=="0" { self.firstSetup=true }
-                                self.status=L("正在准备系统应用 · 已安装 %d 个",Int(parts[2]) ?? 0)
-                            }
-                        } else if line=="@controls ready" {
-                            self.controlsReady=true
-                        } else if line.hasPrefix("@controls error") {
-                            self.controlsReady=false
-                            self.hint(L("按键通道不可用"))
-                        } else if line.hasPrefix("@inputError") {
-                            self.hint(String(line.dropFirst(12)))
-                        } else if line.contains("Macmony: keyboard connected") {
-                            self.guestKeys=true
-                            self.status=L("系统恢复 · 音量键选择，电源键确认")
-                        } else if line.contains("Macmony: live display connected") {
-                            self.status=L("正在连接虚拟键盘…")
-                        } else if line.contains("Macmony: no Virtio keyboard") {
-                            self.status=L("未找到虚拟键盘，请检查内核的 Virtio Input 支持")
-                        } else if line.contains("SAMGR: insert SA:") && self.action != "preview" {
-                            if !self.waitingForFrame && !self.hasPixels {self.status=L("鸿蒙服务注册中，等待图形输出")}
-                        } else if line.contains("ProcessCriticalProcessFault") {
-                            self.status=L("关键服务退出，请查看运行日志")
-                        } else if line.contains("Macmony: entering /bin/init") {
-                            self.status=L("正在执行系统 init…")
-                        } else if line.hasPrefix("正在") {
-                            self.status=String(line)
-                            self.progress=nil
                         }
                     }
                 }
@@ -454,8 +696,15 @@ final class Session: ObservableObject {
                 if task.terminationReason == .uncaughtSignal { self.status = L("已停止") }
                 else if task.terminationStatus == 75 { self.status = L("init 已退出，未收到系统画面") }
                 else if task.terminationStatus != 0 {
-                    self.status = String(self.log.split(separator:"\n").last.map(String.init) ?? L("操作失败"))
+                    self.status = self.logs.lastLine() ?? L("操作失败")
                 } else { self.status = mode == "prepare" ? L("恢复环境已就绪") : (mode=="run" ? L("执行完成"):L("虚拟机已停止")) }
+                self.pipeState.withLock { s in
+                    if s.activeTask === task { s.activeTask = nil }
+                }
+                self.sharedDisplay?.stop()
+                self.sharedDisplay = nil
+                self.inputChannel.disconnect()
+                self.endVMActivity()
                 self.controlPipe=nil
                 self.controlsReady=false
                 self.guestKeys=false
@@ -569,7 +818,7 @@ struct Launcher: View {
     @State private var whole:FullDisplay?
     private func cover() {
         guard whole==nil,let window,let screen=window.screen else {return}
-        let display=FullDisplay(on:screen,ComputerDisplay(session:laptop,settings:$settings,full:true)) {uncover()}
+        let display=FullDisplay(on:screen,session:laptop) {uncover()}
         whole=display
         display.open()
         window.orderOut(nil)
@@ -628,6 +877,7 @@ struct Launcher: View {
             laptop.refreshTransfer()
         }
         .onReceive(Timer.publish(every:3,on:.main,in:.common).autoconnect()) { _ in
+            guard !laptop.displaying && !phone.displaying else {return}
             phone.refreshTransfer()
             laptop.refreshTransfer()
         }
@@ -645,7 +895,7 @@ struct Launcher: View {
         .sheet(isPresented:$logs) {
             VStack(alignment:.leading) {
                 HStack { Text("运行日志").font(.title2.bold());Spacer();Button("完成"){logs=false}.keyboardShortcut(.cancelAction) }
-                console(s.log.isEmpty ? L("暂无日志") : s.log)
+                LogConsoleView(logs:s.logs,emptyText:L("暂无日志"),filter:nil)
             }.frame(width:640,height:390).padding(20)
         }
         .alert("下载并安装 HarmonyOS？",isPresented:$confirm) {
@@ -768,7 +1018,7 @@ struct Launcher: View {
                                 Text(s.status.isEmpty ? String(format:L("已下载 %.1f%%"),s.partial*100):s.status).font(.callout).lineLimit(3)
                                 Spacer()
                                 if s.running && !s.backgroundDownload { Button(s.progress==nil ? L("停止"):L("暂停")){s.stop()} }
-                                else if !s.log.isEmpty { Button("查看日志"){logs=true}.buttonStyle(.link) }
+                                else if !s.logs.isEmpty { Button("查看日志"){logs=true}.buttonStyle(.link) }
                             }
                         }.padding([.horizontal,.bottom],16)
                     }
@@ -802,15 +1052,6 @@ struct Launcher: View {
             }.frame(maxWidth:630).padding(32).frame(maxWidth:.infinity)
         }.background(Color(nsColor:.windowBackgroundColor))
     }
-    func console(_ text:String)->some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                Text(text).font(.body.monospaced()).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).padding()
-                Color.clear.frame(height:1).id("end")
-            }.background(Color(nsColor:.textBackgroundColor),in:RoundedRectangle(cornerRadius:10))
-            .onChange(of:s.log){ _ in proxy.scrollTo("end") }
-        }
-    }
     var terminal:some View {
         VStack {
             HStack {
@@ -819,10 +1060,31 @@ struct Launcher: View {
                 Text(s.status).foregroundStyle(.secondary)
                 if s.running {Button("停止"){s.stop()}}
             }
-            console(s.log.components(separatedBy:"\n").filter{ !$0.hasPrefix("msh: /lib/ld-musl") && !$0.hasPrefix("HiLogAdapter_init:") }.joined(separator:"\n"))
+            LogConsoleView(logs:s.logs,emptyText:"") { text in
+                text.components(separatedBy:"\n").filter{ !$0.hasPrefix("msh: /lib/ld-musl") && !$0.hasPrefix("HiLogAdapter_init:") }.joined(separator:"\n")
+            }
             TextField("输入单条命令，每次执行会新建进程",text:$input).focused($typing).textFieldStyle(.roundedBorder).controlSize(.large)
                 .onSubmit { if !input.isEmpty && !s.running {s.start("run",command:input);input=""} }
         }.padding()
+    }
+}
+
+private struct LogConsoleView: View {
+    @ObservedObject var logs: LogStore
+    let emptyText: String
+    let filter: ((String) -> String)?
+    var body: some View {
+        let raw = logs.text
+        let displayed = raw.isEmpty ? emptyText : (filter?(raw) ?? raw)
+        ScrollViewReader { proxy in
+            ScrollView {
+                Text(displayed).font(.body.monospaced()).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).padding()
+                Color.clear.frame(height:1).id("end")
+            }.background(Color(nsColor:.textBackgroundColor),in:RoundedRectangle(cornerRadius:10))
+            .onChange(of:logs.text){ _ in proxy.scrollTo("end") }
+        }
+        .onAppear { logs.beginObserving() }
+        .onDisappear { logs.endObserving() }
     }
 }
 

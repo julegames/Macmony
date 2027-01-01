@@ -113,7 +113,7 @@ final class LocalDisplay {
                 : CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue:CGImageAlphaInfo.noneSkipFirst.rawValue))
             if incremental != 0,count>0,let provider=CGDataProvider(data:pixels as CFData),
                let image=CGImage(width:w,height:h,bitsPerComponent:8,bitsPerPixel:32,bytesPerRow:w*4,
-                                 space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:flags,provider:provider,
+                                 space:CGColorSpace(name:CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),bitmapInfo:flags,provider:provider,
                                  decode:nil,shouldInterpolate:true,intent:.defaultIntent) {
                 let visible=pixels.withUnsafeBytes { (buf:UnsafeRawBufferPointer)->Bool in
                     for i in stride(from:0,to:buf.count-3,by:388) {
@@ -198,8 +198,6 @@ struct ComputerDisplay: View {
             // Absorb mode rounding and small differences in the Mac safe area.
             let fill=full && abs(geo.size.width*h/(max(1,geo.size.height)*w)-1)<0.01
             ZStack {
-                Color.black
-                if session.screenSize != nil { ScreenView(feed:session.feed) }
                 DesktopPanel(session:session)
                 if session.waitingForDisplay {
                     VStack(spacing:14) {

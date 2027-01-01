@@ -1,7 +1,11 @@
 // Macmony adaptation for the PC product. Compiled in iDroidmony's guest
 // preparation translation unit. Everything written here is in its generated
 // overlay; Huawei's mounted images remain read-only.
+#include <cmath>
 #include "front.inc"
+#include "composer.inc"
+
+static int macmony_pc_w = 720, macmony_pc_h = 1560, macmony_pc_dpi = 160;
 
 // Nearly all of the PC's themes, the default one included, show a video that only
 // the laptop's own decoder can play. Without it the wallpaper stays black. Each
@@ -38,8 +42,65 @@ static void macmony_wallpapers() {
 // made the way of the pointer unpredictable, and it left the Mac's behind.
 static void macmony_pointer() {
     amend("sys_prod/etc/multimodalinput/plugin_info.xml",[](std::string s) {
-        const std::string on="\"pointerPredictInsertionSwitch\" value=\"";
-        return replace_all(s,on+"true",on+"false");
+        const std::string pred="\"pointerPredictInsertionSwitch\" value=\"";
+        s=replace_all(s,pred+"true",pred+"false");
+        const std::string cons="\"inputDeviceConsumerSwitch\" value=\"";
+        return replace_all(s,cons+"true",cons+"false");
+    });
+    // Start from /g/files (which carries the flat 1.0x MouseDynamic curve) rather
+    // than /fw (which has Huawei's non-linear acceleration curve) and set
+    // standard_ppi to the exact physical PPI from composer.cc's truncated phyw/phyh
+    // so 1 EV_REL count equals exactly 1.0000 guest pixel across the screen.
+    const std::string ppi_rel="system/etc/multimodalinput/pointer_motion_acceleration_config.json";
+    std::string ppi_json=read_file("/g/files/"+ppi_rel);
+    if(!ppi_json.empty()) {
+        size_t key=ppi_json.find("\"standard_ppi\"");
+        size_t colon=key==ppi_json.npos ? ppi_json.npos : ppi_json.find(':',key);
+        size_t start=colon==ppi_json.npos ? ppi_json.npos : ppi_json.find_first_of("0123456789",colon+1);
+        if(start!=ppi_json.npos) {
+            size_t end=ppi_json.find_first_not_of("0123456789.",start);
+            if(end==ppi_json.npos)end=ppi_json.size();
+            const uint32_t phyw=(uint32_t)(macmony_pc_w*254/(macmony_pc_dpi*10));
+            const uint32_t phyh=(uint32_t)(macmony_pc_h*254/(macmony_pc_dpi*10));
+            const double actual_ppi=(phyw && phyh)
+                ? (std::hypot((double)macmony_pc_w,(double)macmony_pc_h)*25.4/std::hypot((double)phyw,(double)phyh))
+                : (double)macmony_pc_dpi;
+            char buf[32];
+            snprintf(buf,sizeof buf,"%.4f",actual_ppi);
+            ppi_json.replace(start,end-start,buf);
+            if(!write_file(gen(ppi_rel),ppi_json,0644))
+                say("%s: %s",ppi_rel.c_str(),strerror(errno));
+        }
+    }
+}
+
+// HarmonyOS PC graphics & frame-pacing policy adjustments:
+// 1. Setting id="2" (120 Hz mode) omits <Category name="performance_config">,
+//    leaving HgmCore::isDelayMode_=1 so RSRenderComposer holds every finished
+//    frame in PostDelayTask for 6-12 ms. Adding piplineDelayModeEnable=0
+//    matches Setting id="-1" and id="1" and removes that artificial sleep.
+// 2. Keep stock SpocEnabled=false (stencil pixel occlusion culling causes
+//    flickering on self-drawing web surfaces), raise the UniRender window limit
+//    above 10, and default frame-aware scheduling to 120 Hz.
+static void macmony_graphics() {
+    amend("sys_prod/etc/graphic/hgm_policy_config.xml",[](std::string s) {
+        const std::string tag="<Setting id=\"2\" strategy=\"12\">";
+        size_t pos=s.find(tag);
+        if(pos==s.npos)return s;
+        size_t end=s.find("</Setting>",pos);
+        if(end==s.npos || s.find("performance_config",pos)<end)return s;
+        s.insert(pos+tag.size(),
+            "\n      <Category name=\"performance_config\">"
+            "\n        <Config name=\"pluseNum\" value=\"0\"/>"
+            "\n        <Config name=\"piplineDelayModeEnable\" value=\"0\"/>"
+            "\n      </Category>");
+        return s;
+    });
+    amend("sys_prod/etc/window/resources/window_manager_config.xml",[](std::string s) {
+        return between(s,"<maxUniRenderAppWindowNumber>","</maxUniRenderAppWindowNumber>","24");
+    });
+    amend("sys_prod/etc/frame_aware_sched/hwrme.xml",[](std::string s) {
+        return between(s,"<default_fps>","</default_fps>","120");
     });
 }
 
@@ -47,6 +108,12 @@ static void macmony_pc_drivers() {
     using std::string;
     macmony_wallpapers();
     macmony_pointer();
+    macmony_graphics();
+    // Replace the HDI display composer VDI so multi-layer/translucent frames
+    // composite on the host GPU via Venus (instead of guest CPU blending) and
+    // vertical dirty regions reach screen.cc.
+    write_file(gen("vendor/lib64/libdisplay_composer_vdi_impl.z.so"),
+               string((const char*)composer_vdi_so,composer_vdi_so_len),0755);
     // The PC has a sound policy of its own, which goes before the one that
     // iDroidmony adapts. Its fast pipes need Huawei's sound chip.
     amend("chip_prod/etc/audio/audio_policy_config.xml",adjust_sound);

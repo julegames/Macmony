@@ -11,6 +11,7 @@ import gzip
 import hashlib
 import os
 from pathlib import Path
+import queue
 import re
 import signal
 import shutil
@@ -74,6 +75,9 @@ def initrd(assets,device):
         raise ValueError('Linux 启动组件版本不符')
     records=[(d,0o40755,b'') for d in ('dev','proc','sys')]
     records.append(('init',0o100755,(files/'host').read_bytes()))
+    tuned_msh=files/'msh'
+    if tuned_msh.is_file():
+        records.append(('msh',0o100755,tuned_msh.read_bytes()))
     return gzip.compress(cpio(records),mtime=0)
 
 
@@ -198,7 +202,17 @@ def refresh_rate(gpu):
     return max(60,min(120,int(value))) if gpu and value.isdecimal() else 60
 
 
-def command(base, runtime, work, memory, cores, online=False, bundled=None, gpu=None):
+def qemu_env(base):
+    """Environment for the bundled QEMU/MoltenVK process."""
+    env=os.environ.copy()
+    env.setdefault('MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION','1')
+    cache=Path(base)/'vk_pipeline_cache.bin'
+    cache.parent.mkdir(parents=True,exist_ok=True)
+    env.setdefault('MACMONY_VK_PIPELINE_CACHE',str(cache))
+    return env
+
+
+def command(base, runtime, work, memory, cores, online=False, bundled=None, gpu=None, *, kernel=None):
     width,height,dpi=display_for(base.name,gpu)
     if memory not in (3072,4096,6144,8192,12288,16384) or cores not in (2,4,6,8):
         raise ValueError('虚拟机配置错误')
@@ -210,6 +224,9 @@ def command(base, runtime, work, memory, cores, online=False, bundled=None, gpu=
               'battery':100,'charging':4,'slow':1,'anim':0,'zone':zone}
     qemu=[bundled,'-L',bundled.parent.parent/'share/qemu'] if bundled else ['qemu-system-aarch64']
     card=f'virtio-gpu-pci,xres={width},yres={height}'
+    para=['persist.sys.arkui.vsyncdelay.enable=false',
+          'persist.sys.graphic.shader.highfreq.cachesize=500',
+          'persist.graphic.profiler.renderservice.rdo.enable=false']
     if gpu:
         # The guest installs its Venus driver when it is told the row alignment.
         settings.update(rows=gpu,glass=1,anim=1)
@@ -217,22 +234,28 @@ def command(base, runtime, work, memory, cores, online=False, bundled=None, gpu=
         if base.name=='pc' and settings['hz']>60:
             # HarmonyOS keeps most of the desktop at 60 to save power. This is
             # its own choice "120" in the display settings, as the default.
-            settings['para']='persist.rosen.sethgmrefreshratemode.enabled=2'
+            para.insert(0,'persist.rosen.sethgmrefreshratemode.enabled=2')
     else:
         # Avoid stalls in the default software Vulkan buffer queue.
-        settings['para']='persist.rosen.disableddgr.enabled=1'
+        para.insert(0,'persist.rosen.disableddgr.enabled=1')
+    settings['para']=';'.join(para)
+    kernel_path=Path(kernel) if kernel and Path(kernel).is_file() else runtime/'kernel'
     args=[*qemu,'-no-user-config','-nodefaults','-no-reboot',
           '-machine','virt,accel=hvf,gic-version=3','-cpu','host','-m',str(memory),
-          '-smp',str(cores),'-kernel',runtime/'kernel','-initrd',work/'initrd',
-          '-serial','stdio','-display','none','-monitor','none','-vnc',f'unix:{work}/display.sock',
-          # The guest's kernel otherwise expects a TLB that empties on every ASID
-          # change, as QEMU's own CPU has it. A real CPU keeps its entries, and
-          # programs crash on the stale ones.
-          # The compatibility layer sends all files of a Binder message before
-          # the receiver may read any. With room for only 10, the default, the
-          # desktop's many layers block both sides and the screen stays black.
-          '-append','console=ttyAMA0 panic=-1 loglevel=6 tlb_keeps sysctl.net.unix.max_dgram_qlen=2400 '+' '.join(
-              f'drmy.{k}={v}' for k,v in settings.items())]
+          '-smp',str(cores),'-kernel',kernel_path,'-initrd',work/'initrd',
+          '-serial','stdio','-display','none','-monitor','none']
+    if not bundled:
+        args.extend(['-vnc',f'unix:{work}/display.sock'])
+    # The guest's kernel otherwise expects a TLB that empties on every ASID
+    # change, as QEMU's own CPU has it. A real CPU keeps its entries, and
+    # programs crash on the stale ones.
+    # The compatibility layer sends all files of a Binder message before
+    # the receiver may read any. With room for only 10, the default, the
+    # desktop's many layers block both sides and the screen stays black.
+    args.extend(['-append','console=ttyAMA0 panic=-1 loglevel=5 tlb_keeps sysctl.net.unix.max_dgram_qlen=2400 '+' '.join(
+        f'drmy.{k}={v}' for k,v in settings.items())])
+    if bundled:
+        args.extend(['-object','iothread,id=io0'])
     disks={n:base/(n+'.img') for n in DISKS}
     disks['guest']=runtime/'guest.erofs'
     disks['data']=base/'compat-data.img'
@@ -240,15 +263,16 @@ def command(base, runtime, work, memory, cores, online=False, bundled=None, gpu=
         if not path.is_file():raise FileNotFoundError('缺少分区 '+name)
         mode='discard=unmap,cache=writeback' if name=='data' else 'readonly=on'
         spec=f'if=none,format=raw,id={name},{mode},file='+str(path).replace(',',',,')
-        args.extend(['-drive',spec,'-device',f'virtio-blk-pci,drive={name},serial={name}'])
+        blk=f'virtio-blk-pci,drive={name},serial={name}'+(',iothread=io0' if bundled else '')
+        args.extend(['-drive',spec,'-device',blk])
     args.extend(['-device',card])
     if bundled:
         # Homebrew's QEMU has only VNC, at 30 frames a second.
         args.extend(['-device',f'shm-display,path={work}/frames'])
     args.extend(['-netdev','user,id=nic,restrict='+('off' if online else 'on'),'-device','virtio-net-pci,netdev=nic,romfile=',
                  '-device','virtio-rng-pci','-device','virtio-serial-pci'])
-    for name,backend in [('ctl',f'socket,path={work}/ctl,server=on,wait=off'),('snd',f'socket,path={work}/snd,server=on,wait=off')]:
-        args.extend(['-chardev',f'{backend},id={name}','-device',
+    for name in ('ctl','snd','inp'):
+        args.extend(['-chardev',f'socket,path={work}/{name},server=on,wait=off,id={name}','-device',
                      f'virtserialport,chardev={name},name=moe.n4tsu.droidmony.{name}'])
     return args
 
@@ -338,37 +362,61 @@ def session(base,runtime,assets,*,test_monitor=False):
         work=Path(tmp)
         (work/'initrd').write_bytes(initrd(assets,base.name))
         gpu=find_gpu(bundled)
+        guest_dir=Path(assets)/'guest-pc' if base.name=='pc' and (Path(assets)/'guest-pc').is_dir() else Path(assets)/'guest'
+        tuned_kernel=guest_dir/'kernel'
+        if not tuned_kernel.is_file():
+            tuned_kernel=Path(assets)/'guest'/'kernel'
+        kernel_override=tuned_kernel if tuned_kernel.is_file() else None
         if test_monitor:print('Diagnostic directory',tmp,flush=True)
         print('正在启动 HarmonyOS · 兼容运行时',flush=True)
         with (base/'harmony.log').open('wb') as log:
+            env=qemu_env(base)
             def start():
-                args=command(base,runtime,work,ram,cores,os.getenv('MACMONY_NETWORK')=='1',bundled,gpu)
+                args=command(base,runtime,work,ram,cores,os.getenv('MACMONY_NETWORK')=='1',bundled,gpu,kernel=kernel_override)
                 if test_monitor:args.extend(['-qmp',f'unix:{work}/monitor,server=on,wait=off'])
-                return subprocess.Popen(args,start_new_session=True,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
+                # Keep QEMU in the launcher's session so macOS propagates foreground QoS.
+                return subprocess.Popen(args,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
             vm=start()
             stopping=threading.Event()
-            previous=signal.signal(signal.SIGTERM,lambda *_:stopping.set())
+            previous_term=signal.signal(signal.SIGTERM,lambda *_:stopping.set())
+            previous_int=signal.signal(signal.SIGINT,lambda *_:stopping.set())
+            needed=('ctl','snd','inp','frames' if bundled else 'display.sock')
             try:
                 for _ in range(200):
                     if gpu and vm.poll() is not None and not stopping.is_set():
                         print('GPU 加速启动失败，改用软件渲染',flush=True)
                         gpu=None
-                        for name in ('ctl','snd','display.sock','frames','monitor'):(work/name).unlink(missing_ok=True)
+                        for name in ('ctl','snd','inp','display.sock','frames','monitor'):(work/name).unlink(missing_ok=True)
                         vm=start()
                     if vm.poll() is not None or stopping.is_set():break
-                    if all((work/n).exists() for n in ('ctl','display.sock',*(['frames'] if bundled else []))):break
+                    if all((work/n).exists() for n in needed):break
                     time.sleep(.05)
                 if stopping.is_set():return 0
                 if vm.poll() is not None or not (work/'ctl').exists():
                     raise RuntimeError('虚拟机启动失败，请检查设备目录下的 harmony.log')
                 with socket.socket(socket.AF_UNIX) as channel:
                     channel.connect(str(work/'ctl'))
-                    # The app connects to the first one it is told about.
+                    # The app connects to the display channel it is told about.
                     if bundled:print('@frames '+str(work/'frames'),flush=True)
-                    print('@screen '+str(work/'display.sock'),flush=True)
+                    else:print('@screen '+str(work/'display.sock'),flush=True)
+                    print('@input '+str(work/'inp'),flush=True)
                     print('@sound '+str(work/'snd'),flush=True)
+                    send_lock=threading.Lock()
                     def send(data):
-                        channel.sendall((data+'\n').encode())
+                        raw=(data+'\n').encode()
+                        with send_lock:
+                            channel.sendall(raw)
+                    width,height,_=display_for(base.name,gpu)
+                    delayed=queue.Queue(maxsize=32)
+                    def run_delayed():
+                        while not stopping.is_set():
+                            steps=delayed.get()
+                            if steps is None:return
+                            for payload,delay in steps:
+                                if stopping.is_set():return
+                                try:send(payload)
+                                except OSError:return
+                                if delay and stopping.wait(delay):return
                     def inputs():
                         try:
                             pending=b''
@@ -380,11 +428,15 @@ def session(base,runtime,assets,*,test_monitor=False):
                                 lines=(pending+data).split(b'\n')
                                 pending=lines.pop()
                                 if len(pending)>64:return
-                                width,height,_=display_for(base.name,gpu)
                                 for line in lines:
-                                    for payload,delay in gesture(line.decode('ascii'),width,height):
-                                        send(payload)
-                                        if delay:time.sleep(delay)
+                                    if not line:continue
+                                    steps=list(gesture(line.decode('ascii'),width,height))
+                                    if not steps:continue
+                                    if len(steps)==1 and not steps[0][1]:
+                                        send(steps[0][0])
+                                    else:
+                                        try:delayed.put_nowait(steps)
+                                        except queue.Full:pass
                         except (OSError,ValueError):return
                     started=threading.Event()
                     def events():
@@ -404,7 +456,7 @@ def session(base,runtime,assets,*,test_monitor=False):
                                 if line.startswith('hello '):
                                     send('N '+str(int(time.time()*1000)))
                                     print('@controls ready',flush=True)
-                    for job in (events,inputs):threading.Thread(target=job,daemon=True).start()
+                    for job in (events,run_delayed,inputs):threading.Thread(target=job,daemon=True).start()
                     deadline=time.monotonic()+150
                     while vm.poll() is None and not stopping.wait(1):
                         if deadline and time.monotonic()>deadline and not started.is_set():
@@ -416,9 +468,15 @@ def session(base,runtime,assets,*,test_monitor=False):
                             vm.wait(15)
                         except (OSError,subprocess.TimeoutExpired):pass
             finally:
-                signal.signal(signal.SIGTERM,previous)
-                if vm.poll() is None:vm.terminate()
-                vm.wait()
+                stopping.set()
+                signal.signal(signal.SIGTERM,previous_term)
+                signal.signal(signal.SIGINT,previous_int)
+                if vm.poll() is None:
+                    vm.terminate()
+                    try:vm.wait(5)
+                    except subprocess.TimeoutExpired:
+                        vm.kill()
+                        vm.wait()
         return 0 if stopping.is_set() else vm.returncode
 
 

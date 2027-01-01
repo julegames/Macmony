@@ -305,12 +305,20 @@ class HuaweiGuestTests(unittest.TestCase):
                 self.assertIn('drmy.device.model='+model,config)
                 self.assertIn('drmy.dpi='+str(dpi),config)
                 self.assertIn('drmy.hz=60',config)
-                self.assertIn('drmy.para=persist.rosen.disableddgr.enabled=1',config)
+                para=next(c[10:].split(';') for c in config if c.startswith('drmy.para='))
+                for prop in ('persist.rosen.disableddgr.enabled=1',
+                             'persist.sys.arkui.vsyncdelay.enable=false',
+                             'persist.sys.graphic.shader.highfreq.cachesize=500',
+                             'persist.graphic.profiler.renderservice.rdo.enable=false'):
+                    self.assertIn(prop,para)
+                self.assertIn('loglevel=5',config)
                 w,h=size.split('x')
                 self.assertIn(f'virtio-gpu-pci,xres={w},yres={h}',args)
                 self.assertIn('user,id=nic,restrict=on',args)
                 self.assertIn('user,id=nic,restrict=off',command(base,base,base,4096,4,True))
                 self.assertEqual(args[args.index('-vnc')+1],f'unix:{base}/display.sock')
+                for name in ('ctl','snd','inp'):
+                    self.assertIn(f'virtserialport,chardev={name},name=moe.n4tsu.droidmony.{name}',args)
 
     def test_reject_corrupted_runtime(self):
         import tempfile
@@ -424,24 +432,72 @@ class GPUTests(unittest.TestCase):
             self.assertEqual(args[0],'qemu-system-aarch64')
             self.assertTrue(has(args,'virtio-gpu-pci,'))
             self.assertFalse(has(args,'shm-display'))
+            self.assertIn('-vnc',args)
+            self.assertNotIn('iothread,id=io0',args)
             self.assertIn('drmy.anim=0',kernel)
             self.assertIn('drmy.hz=60',kernel)
+            self.assertIn('loglevel=5',kernel)
             self.assertFalse(has(kernel,'drmy.rows'))
             self.assertIn('tlb_keeps',kernel)
             self.assertIn('sysctl.net.unix.max_dgram_qlen=2400',kernel)
             args,kernel=boot(qemu)
             self.assertEqual(args[:3],[str(qemu),'-L','/x/gpu/share/qemu'])
             self.assertTrue(has(args,'virtio-gpu-pci,') and has(args,'shm-display,path='))
+            self.assertNotIn('-vnc',args)
+            self.assertIn('iothread,id=io0',args)
+            blk=[a for a in args if a.startswith('virtio-blk-pci,')]
+            self.assertEqual(len(blk),7)
+            self.assertTrue(all('iothread=io0' in b for b in blk))
             args,kernel=boot(qemu,'16,16,16,16,16')
             self.assertTrue(has(args,'virtio-gpu-venus-pci,') and has(args,'shm-display,path='))
-            for word in ('drmy.rows=16,16,16,16,16','drmy.anim=1','drmy.hz=120','tlb_keeps'):self.assertIn(word,kernel)
+            self.assertNotIn('-vnc',args)
+            for word in ('drmy.rows=16,16,16,16,16','drmy.anim=1','drmy.hz=120','tlb_keeps','loglevel=5'):self.assertIn(word,kernel)
             self.assertFalse(any('disableddgr' in k for k in kernel))
             self.assertFalse(any('sethgmrefreshratemode' in k for k in kernel))
             pc=Path(d)/'pc'
             pc.mkdir()
             for f in base.iterdir():(pc/f.name).touch()
             args=[str(a) for a in command(pc,base,base,4096,2,False,qemu,'16,16,16,16,16')]
-            self.assertIn('drmy.para=persist.rosen.sethgmrefreshratemode.enabled=2',args[args.index('-append')+1].split())
+            pc_kernel=args[args.index('-append')+1].split()
+            pc_para=next(k[10:].split(';') for k in pc_kernel if k.startswith('drmy.para='))
+            for prop in ('persist.rosen.sethgmrefreshratemode.enabled=2',
+                         'persist.sys.arkui.vsyncdelay.enable=false',
+                         'persist.sys.graphic.shader.highfreq.cachesize=500',
+                         'persist.graphic.profiler.renderservice.rdo.enable=false'):
+                self.assertIn(prop,pc_para)
+
+    def test_qemu_env_and_overrides(self):
+        import inspect,os,tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import harmony_guest as h
+        from recovery import entries
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            base=root/'pc'
+            base.mkdir()
+            for name in [n+'.img' for n in h.DISKS]+['compat-data.img','guest.erofs']:(base/name).touch()
+            with patch.dict(os.environ,{},clear=True):
+                env=h.qemu_env(base)
+                self.assertEqual(env['MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION'],'1')
+                self.assertEqual(env['MACMONY_VK_PIPELINE_CACHE'],str(base/'vk_pipeline_cache.bin'))
+            with patch.dict(os.environ,{'MACMONY_VK_PIPELINE_CACHE':'/custom/cache'},clear=True):
+                self.assertEqual(h.qemu_env(base)['MACMONY_VK_PIPELINE_CACHE'],'/custom/cache')
+            custom=root/'tuned-kernel'
+            args_missing=h.command(base,base,base,4096,2,kernel=custom)
+            self.assertEqual(args_missing[args_missing.index('-kernel')+1],base/'kernel')
+            custom.write_bytes(b'k')
+            args_custom=h.command(base,base,base,4096,2,kernel=custom)
+            self.assertEqual(args_custom[args_custom.index('-kernel')+1],custom)
+            assets=root/'assets'
+            guest=assets/'guest'
+            guest.mkdir(parents=True)
+            (guest/'source-revision').write_text(h.SOURCE)
+            (guest/'host').write_bytes(b'HOST')
+            self.assertEqual(dict(entries(h.initrd(assets,'pc'))),{Path('init'):b'HOST'})
+            (guest/'msh').write_bytes(b'MSH')
+            self.assertEqual(dict(entries(h.initrd(assets,'pc'))),{Path('init'):b'HOST',Path('msh'):b'MSH'})
+            self.assertNotIn('start_new_session=True',inspect.getsource(h.session))
 
 
 class DesktopModeTests(unittest.TestCase):

@@ -1,6 +1,44 @@
+diff -ruN a/server/render_context.c b/server/render_context.c
+--- a/server/render_context.c
+
++++ b/server/render_context.c
+
+@@ -9,6 +9,10 @@
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <unistd.h>
++#ifdef __APPLE__
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
+ 
+ #include "util/u_thread.h"
+ #include "virgl_util.h"
+@@ -76,6 +80,9 @@
+    struct render_context *ctx = arg;
+ 
+    u_thread_setname("virgl-fence");
++#ifdef __APPLE__
++   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+ 
+    for (;;) {
+       struct render_context_op_submit_fence_request req;
+@@ -390,6 +397,9 @@
+ #pragma GCC diagnostic pop
+ 
+    u_thread_setname(thread_name);
++#ifdef __APPLE__
++   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+ }
+ 
+ static const char *ctx_name_expansions[] = {
 diff -ruN a/src/venus/vkr_context.c b/src/venus/vkr_context.c
 --- a/src/venus/vkr_context.c
+
 +++ b/src/venus/vkr_context.c
+
 @@ -337,6 +337,15 @@
      * - vkGetMemoryFdPropertiesKHR for dma_buf fd properties query
      */
@@ -43,9 +81,73 @@ diff -ruN a/src/venus/vkr_context.c b/src/venus/vkr_context.c
  
     return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL);
  }
+diff -ruN a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+--- a/src/venus/vkr_device.c
+
++++ b/src/venus/vkr_device.c
+
+@@ -12,6 +12,7 @@
+ #include "vkr_descriptor_set.h"
+ #include "vkr_device_memory.h"
+ #include "vkr_physical_device.h"
++#include "vkr_pipeline.h"
+ #include "vkr_queue.h"
+ 
+ static VkResult
+@@ -231,6 +232,8 @@
+    mtx_init(&dev->object_mutex, mtx_plain);
+    list_inithead(&dev->objects);
+ 
++   vkr_device_pipeline_cache_init(dev);
++
+    list_add(&dev->base.track_head, &physical_dev->devices);
+ 
+    vkr_context_add_object(ctx, &dev->base);
+@@ -338,6 +341,10 @@
+       /* Destroying VkCommandPool frees all VkCommandBuffer allocated inside. */
+       vkr_command_pool_release(ctx, (struct vkr_command_pool *)obj);
+       break;
++   case VK_OBJECT_TYPE_SHADER_MODULE:
++      vkr_shader_module_release(dev, (struct vkr_shader_module *)obj,
++                                ctx->on_worker_thread);
++      break;
+    default:
+       break;
+    };
+@@ -377,6 +384,8 @@
+    }
+ 
+    mtx_destroy(&dev->free_sync_mutex);
++
++   vkr_device_pipeline_cache_fini(dev, destroy_vk || ctx->on_worker_thread);
+ 
+    if (destroy_vk || ctx->on_worker_thread)
+       vk->DestroyDevice(device, NULL);
+diff -ruN a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+--- a/src/venus/vkr_device.h
+
++++ b/src/venus/vkr_device.h
+
+@@ -29,6 +29,14 @@
+ 
+    /* set when the physical device emulates dma_buf on top of host memory */
+    PFN_vkGetMemoryHostPointerPropertiesEXT GetMemoryHostPointerPropertiesEXT;
++
++   /* process-wide persistent pipeline cache backed onto this VkDevice */
++   struct vkr_object host_pipeline_cache;
++   mtx_t host_pipeline_cache_mutex;
++   bool host_pipeline_cache_dirty;
++   uint32_t host_pipeline_cache_adds;
++   uint32_t host_pipeline_cache_gen;
++   int64_t host_pipeline_cache_last_save_sec;
+ };
+ VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
+ 
 diff -ruN a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
 --- a/src/venus/vkr_device_memory.c
+
 +++ b/src/venus/vkr_device_memory.c
+
 @@ -5,6 +5,11 @@
  
  #include "vkr_device_memory.h"
@@ -211,7 +313,9 @@ diff -ruN a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
           .type = VIRGL_RESOURCE_FD_SHM,
 diff -ruN a/src/venus/vkr_image.c b/src/venus/vkr_image.c
 --- a/src/venus/vkr_image.c
+
 +++ b/src/venus/vkr_image.c
+
 @@ -21,6 +21,37 @@
        ext_create_info->handleTypes &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
  }
@@ -269,7 +373,9 @@ diff -ruN a/src/venus/vkr_image.c b/src/venus/vkr_image.c
     vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
 diff -ruN a/src/venus/vkr_library.c b/src/venus/vkr_library.c
 --- a/src/venus/vkr_library.c
+
 +++ b/src/venus/vkr_library.c
+
 @@ -43,7 +43,11 @@
        return true;
  
@@ -285,18 +391,332 @@ diff -ruN a/src/venus/vkr_library.c b/src/venus/vkr_library.c
     if (lib->handle == NULL)
 diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
 --- a/src/venus/vkr_pipeline.c
+
 +++ b/src/venus/vkr_pipeline.c
-@@ -6,8 +6,123 @@
+
+@@ -5,9 +5,513 @@
+ 
  #include "vkr_pipeline.h"
  
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "vkr_device.h"
  #include "vkr_pipeline_gen.h"
 +#include "vkr_render_pass.h"
  
++#define VKR_HOST_CACHE_MAX_BYTES (128u * 1024u * 1024u)
++
++static pthread_mutex_t vkr_host_cache_lock = PTHREAD_MUTEX_INITIALIZER;
++static bool vkr_host_cache_loaded;
++static uint8_t *vkr_host_cache_data;
++static size_t vkr_host_cache_size;
++static uint32_t vkr_host_cache_gen;
++static uint32_t vkr_host_cache_tmp_seq;
++static char *vkr_host_cache_path;
++
++static int64_t
++vkr_monotonic_sec(void)
++{
++   struct timespec ts;
++   if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
++      return (int64_t)ts.tv_sec;
++   return 0;
++}
++
+ static void
++vkr_host_cache_load_locked(void)
++{
++   if (vkr_host_cache_loaded)
++      return;
++   vkr_host_cache_loaded = true;
++
++   const char *env = getenv("MACMONY_VK_PIPELINE_CACHE");
++   if (!env || !env[0])
++      return;
++
++   vkr_host_cache_path = strdup(env);
++   if (!vkr_host_cache_path)
++      return;
++
++   int fd = open(env, O_RDONLY | O_CLOEXEC);
++   if (fd < 0)
++      return;
++
++   struct stat st;
++   if (fstat(fd, &st) == 0 && st.st_size > 0 &&
++       (uint64_t)st.st_size <= VKR_HOST_CACHE_MAX_BYTES) {
++      size_t sz = (size_t)st.st_size;
++      uint8_t *buf = malloc(sz);
++      if (buf) {
++         size_t off = 0;
++         while (off < sz) {
++            ssize_t r = read(fd, buf + off, sz - off);
++            if (r < 0) {
++               if (errno == EINTR)
++                  continue;
++               break;
++            }
++            if (r == 0)
++               break;
++            off += (size_t)r;
++         }
++         if (off == sz) {
++            vkr_host_cache_data = buf;
++            vkr_host_cache_size = sz;
++            vkr_host_cache_gen = 1;
++         } else {
++            free(buf);
++         }
++      }
++   }
++   close(fd);
++}
++
++static void
++vkr_host_cache_write_atomic(const char *path,
++                            uint32_t seq,
++                            const uint8_t *data,
++                            size_t size)
++{
++   size_t len = strlen(path) + 40;
++   char *tmp = malloc(len);
++   if (!tmp)
++      return;
++   snprintf(tmp, len, "%s.tmp.%ld.%u", path, (long)getpid(), seq);
++
++   int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++   if (fd < 0) {
++      free(tmp);
++      return;
++   }
++
++   size_t off = 0;
++   while (off < size) {
++      ssize_t w = write(fd, data + off, size - off);
++      if (w < 0) {
++         if (errno == EINTR)
++            continue;
++         break;
++      }
++      off += (size_t)w;
++   }
++   const bool ok = (off == size) && (close(fd) == 0);
++   if (!ok) {
++      if (off != size)
++         close(fd);
++      unlink(tmp);
++   } else if (rename(tmp, path) != 0) {
++      unlink(tmp);
++   }
++   free(tmp);
++}
++
++void
++vkr_device_pipeline_cache_init(struct vkr_device *dev)
++{
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   mtx_init(&dev->host_pipeline_cache_mutex, mtx_plain);
++   dev->host_pipeline_cache.type = VK_OBJECT_TYPE_PIPELINE_CACHE;
++   dev->host_pipeline_cache.handle.pipeline_cache = VK_NULL_HANDLE;
++   dev->host_pipeline_cache_dirty = false;
++   dev->host_pipeline_cache_adds = 0;
++   dev->host_pipeline_cache_gen = 0;
++   dev->host_pipeline_cache_last_save_sec = 0;
++
++   if (!vk->CreatePipelineCache || !vk->DestroyPipelineCache ||
++       !vk->GetPipelineCacheData || !vk->MergePipelineCaches)
++      return;
++
++   uint8_t *seed = NULL;
++   size_t seed_size = 0;
++   uint32_t seed_gen = 0;
++
++   pthread_mutex_lock(&vkr_host_cache_lock);
++   vkr_host_cache_load_locked();
++   if (vkr_host_cache_data && vkr_host_cache_size) {
++      seed = malloc(vkr_host_cache_size);
++      if (seed) {
++         memcpy(seed, vkr_host_cache_data, vkr_host_cache_size);
++         seed_size = vkr_host_cache_size;
++         seed_gen = vkr_host_cache_gen;
++      }
++   }
++   pthread_mutex_unlock(&vkr_host_cache_lock);
++
++   VkPipelineCacheCreateInfo ci = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
++      .initialDataSize = seed_size,
++      .pInitialData = seed,
++   };
++   VkPipelineCache cache = VK_NULL_HANDLE;
++   if (vk->CreatePipelineCache(dev->base.handle.device, &ci, NULL, &cache) != VK_SUCCESS &&
++       seed_size > 0) {
++      ci.initialDataSize = 0;
++      ci.pInitialData = NULL;
++      vk->CreatePipelineCache(dev->base.handle.device, &ci, NULL, &cache);
++   }
++   free(seed);
++
++   dev->host_pipeline_cache.handle.pipeline_cache = cache;
++   dev->host_pipeline_cache_gen = seed_gen;
++}
++
++static void
++vkr_device_pipeline_cache_sync(struct vkr_device *dev, bool force)
++{
++   if (dev->host_pipeline_cache.handle.pipeline_cache == VK_NULL_HANDLE)
++      return;
++
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   const int64_t now = vkr_monotonic_sec();
++
++   mtx_lock(&dev->host_pipeline_cache_mutex);
++   if (!dev->host_pipeline_cache_dirty) {
++      mtx_unlock(&dev->host_pipeline_cache_mutex);
++      return;
++   }
++   if (!force) {
++      const bool first_flush =
++         dev->host_pipeline_cache_last_save_sec == 0 &&
++         dev->host_pipeline_cache_adds >= 8;
++      const bool periodic_flush =
++         dev->host_pipeline_cache_adds >= 24 &&
++         (now - dev->host_pipeline_cache_last_save_sec) >= 8;
++      if (!first_flush && !periodic_flush) {
++         mtx_unlock(&dev->host_pipeline_cache_mutex);
++         return;
++      }
++   }
++   dev->host_pipeline_cache_dirty = false;
++   dev->host_pipeline_cache_adds = 0;
++   dev->host_pipeline_cache_last_save_sec = now ? now : 1;
++
++   /* Merge any newer entries persisted by other devices first so we stay monotonic. */
++   uint8_t *global_copy = NULL;
++   size_t global_size = 0;
++   uint32_t global_gen = 0;
++   pthread_mutex_lock(&vkr_host_cache_lock);
++   if (vkr_host_cache_data && vkr_host_cache_size &&
++       vkr_host_cache_gen != dev->host_pipeline_cache_gen) {
++      global_copy = malloc(vkr_host_cache_size);
++      if (global_copy) {
++         memcpy(global_copy, vkr_host_cache_data, vkr_host_cache_size);
++         global_size = vkr_host_cache_size;
++         global_gen = vkr_host_cache_gen;
++      }
++   }
++   pthread_mutex_unlock(&vkr_host_cache_lock);
++
++   if (global_copy) {
++      const VkPipelineCacheCreateInfo ci = {
++         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
++         .initialDataSize = global_size,
++         .pInitialData = global_copy,
++      };
++      VkPipelineCache tmp = VK_NULL_HANDLE;
++      if (vk->CreatePipelineCache(dev->base.handle.device, &ci, NULL, &tmp) == VK_SUCCESS) {
++         vk->MergePipelineCaches(dev->base.handle.device,
++                                 dev->host_pipeline_cache.handle.pipeline_cache, 1, &tmp);
++         vk->DestroyPipelineCache(dev->base.handle.device, tmp, NULL);
++         dev->host_pipeline_cache_gen = global_gen;
++      }
++      free(global_copy);
++   }
++
++   size_t sz = 0;
++   if (vk->GetPipelineCacheData(dev->base.handle.device,
++                                dev->host_pipeline_cache.handle.pipeline_cache,
++                                &sz, NULL) != VK_SUCCESS ||
++       sz == 0 || sz > VKR_HOST_CACHE_MAX_BYTES) {
++      mtx_unlock(&dev->host_pipeline_cache_mutex);
++      return;
++   }
++
++   uint8_t *buf = malloc(sz);
++   if (!buf) {
++      mtx_unlock(&dev->host_pipeline_cache_mutex);
++      return;
++   }
++
++   VkResult res = vk->GetPipelineCacheData(dev->base.handle.device,
++                                           dev->host_pipeline_cache.handle.pipeline_cache,
++                                           &sz, buf);
++   mtx_unlock(&dev->host_pipeline_cache_mutex);
++
++   if (res != VK_SUCCESS || sz == 0) {
++      free(buf);
++      return;
++   }
++
++   char *save_path = NULL;
++   uint8_t *save_buf = NULL;
++   size_t save_size = 0;
++   uint32_t save_seq = 0;
++
++   pthread_mutex_lock(&vkr_host_cache_lock);
++   if (!vkr_host_cache_data || sz > vkr_host_cache_size) {
++      free(vkr_host_cache_data);
++      vkr_host_cache_data = buf;
++      vkr_host_cache_size = sz;
++      vkr_host_cache_gen++;
++      buf = NULL;
++
++      if (vkr_host_cache_path) {
++         save_path = strdup(vkr_host_cache_path);
++         save_buf = malloc(sz);
++         if (save_path && save_buf) {
++            memcpy(save_buf, vkr_host_cache_data, sz);
++            save_size = sz;
++            save_seq = ++vkr_host_cache_tmp_seq;
++         } else {
++            free(save_path);
++            free(save_buf);
++            save_path = NULL;
++            save_buf = NULL;
++         }
++      }
++   }
++   const uint32_t new_gen = vkr_host_cache_gen;
++   pthread_mutex_unlock(&vkr_host_cache_lock);
++
++   free(buf);
++
++   mtx_lock(&dev->host_pipeline_cache_mutex);
++   dev->host_pipeline_cache_gen = new_gen;
++   mtx_unlock(&dev->host_pipeline_cache_mutex);
++
++   if (save_path && save_buf) {
++      vkr_host_cache_write_atomic(save_path, save_seq, save_buf, save_size);
++      free(save_buf);
++      free(save_path);
++   }
++}
++
++void
++vkr_device_pipeline_cache_fini(struct vkr_device *dev, bool destroy_vk)
++{
++   if (destroy_vk && dev->host_pipeline_cache.handle.pipeline_cache != VK_NULL_HANDLE) {
++      vkr_device_pipeline_cache_sync(dev, true);
++      dev->proc_table.DestroyPipelineCache(
++         dev->base.handle.device, dev->host_pipeline_cache.handle.pipeline_cache, NULL);
++      dev->host_pipeline_cache.handle.pipeline_cache = VK_NULL_HANDLE;
++   }
++   mtx_destroy(&dev->host_pipeline_cache_mutex);
++}
++
 +/* HarmonyOS' shaders decorate some types with an ArrayStride of zero, which SPIR-V
 + * does not allow and stricter compilers reject. Turn such a decoration into no-ops
 + * of the same length, so that nothing has to be moved.
 + */
- static void
++static void
 +vkr_shader_drop_zero_strides(const VkShaderModuleCreateInfo *info)
 +{
 +   enum { MAGIC = 0x07230203, OP_NOP = 0, OP_FUNCTION = 54, OP_DECORATE = 71, ARRAY_STRIDE = 6 };
@@ -369,7 +789,33 @@ diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
 +   return true;
 +}
 +
-+/* Point the stage at a marked copy of its shader. The caller frees the result. */
++void
++vkr_shader_module_release(struct vkr_device *dev,
++                          struct vkr_shader_module *module,
++                          bool destroy_vk)
++{
++   if (!module->has_mutex)
++      return;
++
++   mtx_lock(&module->marked_mutex);
++   if (destroy_vk && dev) {
++      for (uint32_t i = 0; i < module->marked_count; i++) {
++         if (module->marked[i].base.handle.shader_module != VK_NULL_HANDLE) {
++            dev->proc_table.DestroyShaderModule(
++               dev->base.handle.device, module->marked[i].base.handle.shader_module, NULL);
++            module->marked[i].base.handle.shader_module = VK_NULL_HANDLE;
++         }
++      }
++   }
++   module->marked_count = 0;
++   mtx_unlock(&module->marked_mutex);
++   mtx_destroy(&module->marked_mutex);
++   module->has_mutex = false;
++}
++
++/* Point the stage at a cached marked copy of its shader. Returns a non-NULL
++ * temporary module only when the per-shader cache is full; caller frees that.
++ */
 +static struct vkr_shader_module *
 +vkr_shader_mark_reads(struct vkr_device *dev,
 +                      const VkGraphicsPipelineCreateInfo *info,
@@ -377,31 +823,83 @@ diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
 +{
 +   struct vn_device_proc_table *vk = &dev->proc_table;
 +   const struct vkr_render_pass *pass = vkr_render_pass_from_handle(info->renderPass);
-+   const struct vkr_shader_module *module = vkr_shader_module_from_handle(stage->module);
++   struct vkr_shader_module *module = vkr_shader_module_from_handle(stage->module);
 +
 +   if (stage->stage != VK_SHADER_STAGE_FRAGMENT_BIT || !pass || !module ||
 +       !module->input_code_size || info->subpass >= VKR_READS_SUBPASSES)
 +      return NULL;
 +
-+   struct vkr_shader_module *copy = calloc(1, sizeof(*copy) + module->input_code_size);
-+   if (!copy)
++   const uint8_t *reads = pass->reads[info->subpass];
++   bool any_read = false;
++   for (uint32_t i = 0; i < VKR_READS_INPUTS; i++) {
++      if (reads[i]) {
++         any_read = true;
++         break;
++      }
++   }
++   if (!any_read)
 +      return NULL;
-+   copy->base = module->base;
-+   memcpy(copy->input_code, module->input_code, module->input_code_size);
 +
++   if (module->has_mutex) {
++      mtx_lock(&module->marked_mutex);
++      for (uint32_t i = 0; i < module->marked_count; i++) {
++         if (memcmp(module->marked[i].reads, reads, VKR_READS_INPUTS) == 0) {
++            stage->module = (VkShaderModule)(uintptr_t)&module->marked[i].base;
++            mtx_unlock(&module->marked_mutex);
++            return NULL;
++         }
++      }
++      mtx_unlock(&module->marked_mutex);
++   }
++
++   uint32_t *buf = malloc(module->input_code_size);
++   if (!buf)
++      return NULL;
++   memcpy(buf, module->input_code, module->input_code_size);
++
++   VkShaderModule vk_mod = VK_NULL_HANDLE;
 +   const VkShaderModuleCreateInfo marked = {
 +      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
 +      .codeSize = module->input_code_size,
-+      .pCode = copy->input_code,
++      .pCode = buf,
 +   };
-+   if (!vkr_shader_subpass_inputs(copy->input_code, module->input_code_size / 4,
-+                                  pass->reads[info->subpass]) ||
-+       vk->CreateShaderModule(dev->base.handle.device, &marked, NULL,
-+                              &copy->base.handle.shader_module) != VK_SUCCESS) {
-+      free(copy);
++   const bool ok =
++      vkr_shader_subpass_inputs(buf, module->input_code_size / 4, reads) &&
++      vk->CreateShaderModule(dev->base.handle.device, &marked, NULL, &vk_mod) ==
++         VK_SUCCESS;
++   free(buf);
++   if (!ok)
 +      return NULL;
++
++   if (module->has_mutex) {
++      mtx_lock(&module->marked_mutex);
++      for (uint32_t i = 0; i < module->marked_count; i++) {
++         if (memcmp(module->marked[i].reads, reads, VKR_READS_INPUTS) == 0) {
++            stage->module = (VkShaderModule)(uintptr_t)&module->marked[i].base;
++            mtx_unlock(&module->marked_mutex);
++            vk->DestroyShaderModule(dev->base.handle.device, vk_mod, NULL);
++            return NULL;
++         }
++      }
++      if (module->marked_count < VKR_SHADER_MARKED_CACHE_MAX) {
++         struct vkr_shader_marked_entry *entry = &module->marked[module->marked_count++];
++         entry->base = module->base;
++         entry->base.handle.shader_module = vk_mod;
++         memcpy(entry->reads, reads, VKR_READS_INPUTS);
++         stage->module = (VkShaderModule)(uintptr_t)&entry->base;
++         mtx_unlock(&module->marked_mutex);
++         return NULL;
++      }
++      mtx_unlock(&module->marked_mutex);
 +   }
 +
++   struct vkr_shader_module *copy = calloc(1, sizeof(*copy));
++   if (!copy) {
++      vk->DestroyShaderModule(dev->base.handle.device, vk_mod, NULL);
++      return NULL;
++   }
++   copy->base = module->base;
++   copy->base.handle.shader_module = vk_mod;
 +   stage->module = (VkShaderModule)(uintptr_t)copy;
 +   return copy;
 +}
@@ -410,7 +908,7 @@ diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
  vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCreateShaderModule *args)
  {
-@@ -41,7 +156,29 @@
+@@ -41,13 +545,43 @@
        return;
     }
  
@@ -431,9 +929,13 @@ diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
 +      args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
 +      return;
 +   }
++   if (mtx_init(&module->marked_mutex, mtx_plain) == thrd_success)
++      module->has_mutex = true;
 +   module->input_code_size = size;
 +   memcpy(module->input_code, args->pCreateInfo->pCode, size);
 +   if (vkr_shader_module_create_driver_handle(ctx, args, module) != VK_SUCCESS) {
++      if (module->has_mutex)
++         mtx_destroy(&module->marked_mutex);
 +      free(module);
 +      return;
 +   }
@@ -441,7 +943,35 @@ diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
  }
  
  static void
-@@ -114,7 +251,30 @@
+ vkr_dispatch_vkDestroyShaderModule(struct vn_dispatch_context *dispatch,
+                                    struct vn_command_vkDestroyShaderModule *args)
+ {
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_shader_module *module = vkr_shader_module_from_handle(args->shaderModule);
++   if (dev && module)
++      vkr_shader_module_release(dev, module, true);
+    vkr_shader_module_destroy_and_remove(dispatch->data, args);
+ }
+ 
+@@ -69,7 +603,16 @@
+ vkr_dispatch_vkCreatePipelineCache(struct vn_dispatch_context *dispatch,
+                                    struct vn_command_vkCreatePipelineCache *args)
+ {
+-   vkr_pipeline_cache_create_and_add(dispatch->data, args);
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_pipeline_cache *cache =
++      vkr_pipeline_cache_create_and_add(dispatch->data, args);
++   if (cache && dev && dev->host_pipeline_cache.handle.pipeline_cache != VK_NULL_HANDLE) {
++      mtx_lock(&dev->host_pipeline_cache_mutex);
++      dev->proc_table.MergePipelineCaches(
++         dev->base.handle.device, cache->base.handle.pipeline_cache, 1,
++         &dev->host_pipeline_cache.handle.pipeline_cache);
++      mtx_unlock(&dev->host_pipeline_cache_mutex);
++   }
+ }
+ 
+ static void
+@@ -114,9 +657,51 @@
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct object_array arr;
  
@@ -460,6 +990,12 @@ diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
 +            dev, info, (VkPipelineShaderStageCreateInfo *)&info->pStages[j]);
 +   }
 +
++   const bool has_host_cache =
++      dev->host_pipeline_cache.handle.pipeline_cache != VK_NULL_HANDLE;
++   const bool used_host_cache = has_host_cache && args->pipelineCache == VK_NULL_HANDLE;
++   if (used_host_cache)
++      args->pipelineCache = (VkPipelineCache)(uintptr_t)&dev->host_pipeline_cache;
++
 +   const VkResult result = vkr_graphics_pipeline_create_array(ctx, args, &arr);
 +   for (uint32_t i = 0; marked && i < args->createInfoCount; i++) {
 +      if (marked[i]) {
@@ -472,34 +1008,133 @@ diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
 +   if (result < VK_SUCCESS)
        return;
  
++   if (has_host_cache) {
++      mtx_lock(&dev->host_pipeline_cache_mutex);
++      if (!used_host_cache && args->pipelineCache != VK_NULL_HANDLE) {
++         dev->proc_table.MergePipelineCaches(
++            dev->base.handle.device, dev->host_pipeline_cache.handle.pipeline_cache, 1,
++            &args->pipelineCache);
++      }
++      dev->host_pipeline_cache_dirty = true;
++      dev->host_pipeline_cache_adds += args->createInfoCount;
++      mtx_unlock(&dev->host_pipeline_cache_mutex);
++      vkr_device_pipeline_cache_sync(dev, false);
++   }
++
     vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
-@@ -128,6 +288,9 @@
-    struct vkr_context *ctx = dispatch->data;
+ }
+ 
+@@ -129,8 +714,30 @@
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct object_array arr;
-+
+ 
 +   for (uint32_t i = 0; i < args->createInfoCount; i++)
 +      vkr_shader_fix_stage(&args->pCreateInfos[i].stage);
- 
++
++   const bool has_host_cache =
++      dev->host_pipeline_cache.handle.pipeline_cache != VK_NULL_HANDLE;
++   const bool used_host_cache = has_host_cache && args->pipelineCache == VK_NULL_HANDLE;
++   if (used_host_cache)
++      args->pipelineCache = (VkPipelineCache)(uintptr_t)&dev->host_pipeline_cache;
++
     if (vkr_compute_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
        return;
++
++   if (has_host_cache) {
++      mtx_lock(&dev->host_pipeline_cache_mutex);
++      if (!used_host_cache && args->pipelineCache != VK_NULL_HANDLE) {
++         dev->proc_table.MergePipelineCaches(
++            dev->base.handle.device, dev->host_pipeline_cache.handle.pipeline_cache, 1,
++            &args->pipelineCache);
++      }
++      dev->host_pipeline_cache_dirty = true;
++      dev->host_pipeline_cache_adds += args->createInfoCount;
++      mtx_unlock(&dev->host_pipeline_cache_mutex);
++      vkr_device_pipeline_cache_sync(dev, false);
++   }
+ 
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
+ }
 diff -ruN a/src/venus/vkr_pipeline.h b/src/venus/vkr_pipeline.h
 --- a/src/venus/vkr_pipeline.h
+
 +++ b/src/venus/vkr_pipeline.h
-@@ -10,6 +10,10 @@
+
+@@ -7,11 +7,42 @@
+ #define VKR_PIPELINE_H
  
+ #include "vkr_common.h"
++#include "vkr_render_pass.h"
+ 
++struct vkr_device;
++
++#define VKR_SHADER_MARKED_CACHE_MAX 4
++
++struct vkr_shader_marked_entry {
++   struct vkr_object base;
++   uint8_t reads[VKR_READS_INPUTS];
++};
++
  struct vkr_shader_module {
     struct vkr_object base;
++
++   /* Cached marked shader modules for color-attachment subpass reads. */
++   bool has_mutex;
++   mtx_t marked_mutex;
++   uint32_t marked_count;
++   struct vkr_shader_marked_entry marked[VKR_SHADER_MARKED_CACHE_MAX];
 +
 +   /* The SPIR-V, kept only when the shader reads subpass inputs. */
 +   size_t input_code_size;
 +   uint32_t input_code[];
  };
  VKR_DEFINE_OBJECT_CAST(shader_module, VK_OBJECT_TYPE_SHADER_MODULE, VkShaderModule)
++
++void
++vkr_shader_module_release(struct vkr_device *dev,
++                          struct vkr_shader_module *module,
++                          bool destroy_vk);
++
++void
++vkr_device_pipeline_cache_init(struct vkr_device *dev);
++
++void
++vkr_device_pipeline_cache_fini(struct vkr_device *dev, bool destroy_vk);
  
+ struct vkr_pipeline_layout {
+    struct vkr_object base;
+diff -ruN a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+--- a/src/venus/vkr_queue.c
+
++++ b/src/venus/vkr_queue.c
+
+@@ -5,6 +5,11 @@
+ 
+ #include "vkr_queue.h"
+ 
++#ifdef __APPLE__
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
++
+ #include "venus-protocol/vn_protocol_renderer_queue.h"
+ 
+ #include "vkr_context.h"
+@@ -159,6 +164,9 @@
+ 
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-queue-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++#ifdef __APPLE__
++   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+ 
+    mtx_lock(&queue->sync_thread.mutex);
+    while (true) {
 diff -ruN a/src/venus/vkr_render_pass.c b/src/venus/vkr_render_pass.c
 --- a/src/venus/vkr_render_pass.c
+
 +++ b/src/venus/vkr_render_pass.c
+
 @@ -7,11 +7,30 @@
  
  #include "vkr_render_pass_gen.h"
@@ -542,7 +1177,9 @@ diff -ruN a/src/venus/vkr_render_pass.c b/src/venus/vkr_render_pass.c
  }
 diff -ruN a/src/venus/vkr_render_pass.h b/src/venus/vkr_render_pass.h
 --- a/src/venus/vkr_render_pass.h
+
 +++ b/src/venus/vkr_render_pass.h
+
 @@ -8,8 +8,16 @@
  
  #include "vkr_common.h"
@@ -562,7 +1199,9 @@ diff -ruN a/src/venus/vkr_render_pass.h b/src/venus/vkr_render_pass.h
  
 diff -ruN a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
 --- a/src/venus/vkr_renderer.c
+
 +++ b/src/venus/vkr_renderer.c
+
 @@ -226,7 +226,8 @@
     TRACE_FUNC();
  
@@ -575,7 +1214,9 @@ diff -ruN a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
  
 diff -ruN a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
 --- a/src/venus/vkr_ring.c
+
 +++ b/src/venus/vkr_ring.c
+
 @@ -8,6 +8,10 @@
  #include <stdio.h>
  #include <sys/resource.h>

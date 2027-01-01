@@ -1,6 +1,35 @@
+diff -ruN a/accel/hvf/hvf-accel-ops.c b/accel/hvf/hvf-accel-ops.c
+--- a/accel/hvf/hvf-accel-ops.c
+
++++ b/accel/hvf/hvf-accel-ops.c
+
+@@ -48,6 +48,10 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#ifdef __APPLE__
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
+ #include "qemu/guest-random.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/queue.h"
+@@ -157,6 +161,10 @@
+     int r;
+ 
+     assert(hvf_enabled());
++
++#ifdef __APPLE__
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+ 
+     rcu_register_thread();
+ 
 diff -ruN a/hw/display/meson.build b/hw/display/meson.build
 --- a/hw/display/meson.build
+
 +++ b/hw/display/meson.build
+
 @@ -78,6 +78,8 @@
      virtio_gpu_ss.add(files('virtio-gpu-udmabuf-stubs.c'))
    endif
@@ -21,7 +50,9 @@ diff -ruN a/hw/display/meson.build b/hw/display/meson.build
    if virgl.found() and opengl.found()
 diff -ruN a/hw/display/virtio-gpu-pci-venus.c b/hw/display/virtio-gpu-pci-venus.c
 --- a/hw/display/virtio-gpu-pci-venus.c
+
 +++ b/hw/display/virtio-gpu-pci-venus.c
+
 @@ -0,0 +1,45 @@
 +/*
 + * PCI version of virtio-gpu with Vulkan, for hosts without OpenGL
@@ -70,8 +101,10 @@ diff -ruN a/hw/display/virtio-gpu-pci-venus.c b/hw/display/virtio-gpu-pci-venus.
 +DEFINE_TYPES(virtio_gpu_venus_pci_types)
 diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 --- a/hw/display/virtio-gpu-venus.c
+
 +++ b/hw/display/virtio-gpu-venus.c
-@@ -0,0 +1,643 @@
+
+@@ -0,0 +1,926 @@
 +/*
 + * virtio-gpu with Vulkan for the guest, for hosts without OpenGL
 + *
@@ -98,9 +131,17 @@ diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 +#include "hw/virtio/virtio-gpu-venus.h"
 +#include "migration/vmstate.h"
 +#include "system/memory.h"
++#include "ui/shm-display.h"
 +
 +#include <sys/mman.h>
 +#include <virglrenderer.h>
++#ifdef __APPLE__
++#include <mach/mach_init.h>
++#include <mach/task.h>
++#include <mach/task_policy.h>
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
 +
 +#define VENUS_MAX_CONTEXTS 1024
 +#define VENUS_MAX_BLOBS    65536
@@ -119,7 +160,10 @@ diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 +
 +typedef struct VenusBlob {
 +    uint32_t id;
++    uint32_t wire_id;
 +    uint64_t size;
++    int shm_fd;
++    uint64_t shm_size;
 +    VenusMapping *mapping;
 +} VenusBlob;
 +
@@ -166,6 +210,22 @@ diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 +
 +static void venus_destroy_blob(VirtIOGPUVenus *v, VenusBlob *blob)
 +{
++    for (int i = 0; i < VIRTIO_GPU_MAX_SCANOUTS; i++) {
++        if (v->scanout_blob[i].resource_id == blob->id) {
++            memset(&v->scanout_blob[i], 0, sizeof(v->scanout_blob[i]));
++            if (i == 0) {
++                shm_display_clear_active_blob();
++            }
++        }
++    }
++    if (blob->wire_id) {
++        shm_display_blob_destroy(blob->wire_id);
++        blob->wire_id = 0;
++    }
++    if (blob->shm_fd >= 0) {
++        close(blob->shm_fd);
++        blob->shm_fd = -1;
++    }
 +    venus_unmap(v, blob);
 +    virgl_renderer_resource_unref(blob->id);
 +    g_free(blob);
@@ -346,6 +406,7 @@ diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 +    blob = g_new0(VenusBlob, 1);
 +    blob->id = cb.resource_id;
 +    blob->size = cb.size;
++    blob->shm_fd = -1;
 +    g_hash_table_insert(v->blobs, GUINT_TO_POINTER(blob->id), blob);
 +}
 +
@@ -463,6 +524,206 @@ diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 +    return venus_find_blob(VIRTIO_GPU_VENUS(g), le32_to_cpu(c2d.resource_id));
 +}
 +
++static bool venus_blob_ensure_shm_fd(VirtIOGPUVenus *v, VenusBlob *blob)
++{
++    uint32_t fd_type = 0;
++    int fd = -1;
++
++    if (blob->shm_fd >= 0) {
++        return true;
++    }
++    if (virgl_renderer_resource_export_blob(blob->id, &fd_type, &fd)) {
++        return false;
++    }
++    if (fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_SHM || fd < 0) {
++        if (fd >= 0) {
++            close(fd);
++        }
++        return false;
++    }
++    blob->shm_fd = fd;
++    blob->shm_size = QEMU_ALIGN_UP(blob->size, qemu_real_host_page_size());
++    if (!blob->wire_id) {
++        blob->wire_id = ++v->next_wire_id;
++        if (!blob->wire_id) {
++            blob->wire_id = ++v->next_wire_id;
++        }
++    }
++    return true;
++}
++
++static void venus_clear_scanout_blob(VirtIOGPUVenus *v, uint32_t scanout_id)
++{
++    if (scanout_id < VIRTIO_GPU_MAX_SCANOUTS &&
++        v->scanout_blob[scanout_id].resource_id) {
++        memset(&v->scanout_blob[scanout_id], 0, sizeof(v->scanout_blob[scanout_id]));
++        if (scanout_id == 0) {
++            shm_display_clear_active_blob();
++        }
++    }
++}
++
++/* Returns true when the command targets one of our HOST3D blobs. */
++static bool venus_cmd_set_scanout_blob(VirtIOGPU *g,
++                                       struct virtio_gpu_ctrl_command *cmd)
++{
++    VirtIOGPUVenus *v = VIRTIO_GPU_VENUS(g);
++    VirtIOGPUBase *b = VIRTIO_GPU_BASE(g);
++    struct virtio_gpu_set_scanout_blob ss;
++    VenusBlob *blob;
++    uint32_t stride;
++    uint64_t offset, aligned_size;
++
++    if (iov_to_buf(cmd->elem.out_sg, cmd->elem.out_num, 0,
++                   &ss, sizeof(ss)) != sizeof(ss)) {
++        return false;
++    }
++    virtio_gpu_scanout_blob_bswap(&ss);
++
++    if (ss.scanout_id >= b->conf.max_outputs) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID;
++        return true;
++    }
++
++    if (ss.resource_id == 0) {
++        if (v->scanout_blob[ss.scanout_id].resource_id) {
++            venus_clear_scanout_blob(v, ss.scanout_id);
++            virtio_gpu_disable_scanout(g, ss.scanout_id);
++            return true;
++        }
++        return false;
++    }
++
++    blob = venus_find_blob(v, ss.resource_id);
++    if (!blob) {
++        venus_clear_scanout_blob(v, ss.scanout_id);
++        return false;
++    }
++
++    stride = ss.strides[0];
++    if (ss.r.width < 16 || ss.r.height < 16 ||
++        (uint64_t)ss.r.x + ss.r.width > ss.width ||
++        (uint64_t)ss.r.y + ss.r.height > ss.height ||
++        stride < (uint64_t)ss.width * 4 || stride > INT_MAX) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
++        return true;
++    }
++
++    switch (ss.format) {
++    case VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM:
++    case VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM:
++    case VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM:
++    case VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM:
++    case VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM:
++    case VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM:
++    case VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM:
++    case VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM:
++        break;
++    default:
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
++        return true;
++    }
++
++    aligned_size = QEMU_ALIGN_UP(blob->size, qemu_real_host_page_size());
++    offset = (uint64_t)ss.offsets[0] + (uint64_t)ss.r.y * stride +
++             (uint64_t)ss.r.x * 4;
++    if (offset > UINT32_MAX ||
++        offset + (uint64_t)stride * ss.r.height > aligned_size) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
++        return true;
++    }
++
++    if (!venus_blob_ensure_shm_fd(v, blob)) {
++        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
++        return true;
++    }
++
++    /*
++     * Linux virtio-gpu's primary plane only permits XR24 (B8G8R8X8_UNORM),
++     * while HarmonyOS renders red-first RGBA/RGBX bytes into the blob.
++     * Keep format = 0 (RGBA/RGBX) for consistency with the 2D scanout path.
++     */
++    v->scanout_blob[ss.scanout_id] = (VenusScanoutBlob){
++        .resource_id = blob->id,
++        .width = ss.r.width,
++        .height = ss.r.height,
++        .stride = stride,
++        .offset = (uint32_t)offset,
++        .format = 0,
++    };
++
++    b->enable = 1;
++    b->scanout[ss.scanout_id].resource_id = blob->id;
++    b->scanout[ss.scanout_id].x = ss.r.x;
++    b->scanout[ss.scanout_id].y = ss.r.y;
++    b->scanout[ss.scanout_id].width = ss.r.width;
++    b->scanout[ss.scanout_id].height = ss.r.height;
++    return true;
++}
++
++/* Returns true when the flush targets one of our HOST3D blobs. */
++static bool venus_cmd_resource_flush(VirtIOGPU *g,
++                                     struct virtio_gpu_ctrl_command *cmd)
++{
++    VirtIOGPUVenus *v = VIRTIO_GPU_VENUS(g);
++    struct virtio_gpu_resource_flush rf;
++    VenusBlob *blob;
++
++    if (iov_to_buf(cmd->elem.out_sg, cmd->elem.out_num, 0,
++                   &rf, sizeof(rf)) != sizeof(rf)) {
++        return false;
++    }
++    virtio_gpu_bswap_32(&rf, sizeof(rf));
++
++    blob = venus_find_blob(v, rf.resource_id);
++    if (!blob) {
++        return false;
++    }
++
++    if (v->scanout_blob[0].resource_id == blob->id &&
++        blob->shm_fd >= 0 && shm_display_active()) {
++        const VenusScanoutBlob *sb = &v->scanout_blob[0];
++        uint32_t dirty_top = MIN(rf.r.y, sb->height);
++        uint32_t dirty_bot = (uint32_t)MIN((uint64_t)rf.r.y + rf.r.height,
++                                           sb->height);
++        if (dirty_top >= dirty_bot) {
++            dirty_top = 0;
++            dirty_bot = sb->height;
++        }
++        shm_display_publish_blob(blob->wire_id, blob->shm_fd, blob->shm_size,
++                                 sb->width, sb->height, sb->stride, sb->offset,
++                                 sb->format, dirty_top, dirty_bot);
++    }
++    return true;
++}
++
++static bool venus_cmd_transfer_to_host_2d(VirtIOGPU *g,
++                                          struct virtio_gpu_ctrl_command *cmd)
++{
++    struct virtio_gpu_transfer_to_host_2d t2d;
++
++    if (iov_to_buf(cmd->elem.out_sg, cmd->elem.out_num, 0,
++                   &t2d, sizeof(t2d)) != sizeof(t2d)) {
++        return false;
++    }
++    virtio_gpu_t2d_bswap(&t2d);
++    /* HOST3D blobs already live in shared host RAM; no host copy is needed. */
++    return venus_find_blob(VIRTIO_GPU_VENUS(g), t2d.resource_id) != NULL;
++}
++
++static void venus_note_set_scanout_2d(VirtIOGPU *g,
++                                      struct virtio_gpu_ctrl_command *cmd)
++{
++    struct virtio_gpu_set_scanout ss;
++
++    if (iov_to_buf(cmd->elem.out_sg, cmd->elem.out_num, 0,
++                   &ss, sizeof(ss)) != sizeof(ss)) {
++        return;
++    }
++    virtio_gpu_bswap_32(&ss, sizeof(ss));
++    venus_clear_scanout_blob(VIRTIO_GPU_VENUS(g), ss.scanout_id);
++}
++
 +static void venus_process_cmd(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
 +{
 +    struct virtio_gpu_ctrl_hdr *hdr = &cmd->cmd_hdr;
@@ -499,6 +760,25 @@ diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 +    case VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB:
 +        venus_cmd_unmap_blob(g, cmd);
 +        break;
++    case VIRTIO_GPU_CMD_SET_SCANOUT_BLOB:
++        if (!venus_cmd_set_scanout_blob(g, cmd)) {
++            virtio_gpu_simple_process_cmd(g, cmd);
++        }
++        break;
++    case VIRTIO_GPU_CMD_SET_SCANOUT:
++        venus_note_set_scanout_2d(g, cmd);
++        virtio_gpu_simple_process_cmd(g, cmd);
++        break;
++    case VIRTIO_GPU_CMD_RESOURCE_FLUSH:
++        if (!venus_cmd_resource_flush(g, cmd)) {
++            virtio_gpu_simple_process_cmd(g, cmd);
++        }
++        break;
++    case VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D:
++        if (!venus_cmd_transfer_to_host_2d(g, cmd)) {
++            virtio_gpu_simple_process_cmd(g, cmd);
++        }
++        break;
 +    case VIRTIO_GPU_CMD_RESOURCE_UNREF:
 +        if (!venus_cmd_unref(g, cmd)) {
 +            virtio_gpu_simple_process_cmd(g, cmd);
@@ -518,22 +798,46 @@ diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 +    if (cmd->finished) {
 +        return;
 +    }
-+    if (!cmd->error && (hdr->flags & VIRTIO_GPU_FLAG_FENCE) &&
-+        (hdr->flags & VIRTIO_GPU_FLAG_INFO_RING_IDX)) {
-+        if (!venus_has_context(VIRTIO_GPU_VENUS(g), hdr->ctx_id)) {
-+            cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID;
-+        } else if (!virgl_renderer_context_create_fence(hdr->ctx_id, 0,
-+                                                        hdr->ring_idx,
-+                                                        hdr->fence_id)) {
-+            /* Answered by venus_fence_bh() once the GPU gets there. */
++    if (!cmd->error && (hdr->flags & VIRTIO_GPU_FLAG_FENCE)) {
++        if (hdr->flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) {
++            if (!venus_has_context(VIRTIO_GPU_VENUS(g), hdr->ctx_id)) {
++                cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID;
++            } else if (!virgl_renderer_context_create_fence(hdr->ctx_id, 0,
++                                                            hdr->ring_idx,
++                                                            hdr->fence_id)) {
++                /* Answered by venus_fence_bh() once the GPU gets there. */
++                return;
++            } else {
++                cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
++            }
++        } else if (shm_display_blob_busy()) {
++            /* Answered by venus_blob_released() once the viewer finishes reading. */
 +            return;
-+        } else {
-+            cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
 +        }
 +    }
 +    /* Everything else was done right away, and so was its fence. */
 +    virtio_gpu_ctrl_response_nodata(g, cmd, cmd->error ? cmd->error :
 +                                    VIRTIO_GPU_RESP_OK_NODATA);
++}
++
++static void venus_blob_released(void *opaque)
++{
++    VirtIOGPUVenus *v = opaque;
++    VirtIOGPU *g = VIRTIO_GPU(v);
++    struct virtio_gpu_ctrl_command *cmd, *tmp;
++
++    if (shm_display_blob_busy()) {
++        return;
++    }
++    QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
++        if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) {
++            continue;
++        }
++        virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
++        QTAILQ_REMOVE(&g->fenceq, cmd, next);
++        g->inflight--;
++        g_free(cmd);
++    }
 +}
 +
 +/* Fences of one ring are passed in order, and later ones include earlier ones. */
@@ -549,7 +853,8 @@ diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 +    while ((fence = QSLIST_FIRST(&done))) {
 +        QSLIST_REMOVE_HEAD(&done, next);
 +        QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
-+            if (cmd->cmd_hdr.ctx_id != fence->ctx_id ||
++            if (!(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) ||
++                cmd->cmd_hdr.ctx_id != fence->ctx_id ||
 +                cmd->cmd_hdr.ring_idx != fence->ring_idx ||
 +                cmd->cmd_hdr.fence_id > fence->fence_id) {
 +                continue;
@@ -605,6 +910,8 @@ diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 +        g_hash_table_iter_remove(&iter);
 +        venus_destroy_blob(v, value);
 +    }
++    memset(v->scanout_blob, 0, sizeof(v->scanout_blob));
++    shm_display_clear_active_blob();
 +
 +    /* A new guest starts counting anew, old fences must not reach it. */
 +    QSLIST_MOVE_ATOMIC(&done, &v->fences);
@@ -648,6 +955,14 @@ diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 +    v->contexts = g_hash_table_new(NULL, NULL);
 +    v->blobs = g_hash_table_new(NULL, NULL);
 +    v->fence_bh = qemu_bh_new(venus_fence_bh, v);
++#ifdef __APPLE__
++    {
++        task_category_policy_data_t policy = { TASK_FOREGROUND_APPLICATION };
++        task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY,
++                        (task_policy_t)&policy, TASK_CATEGORY_POLICY_COUNT);
++        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++    }
++#endif
 +
 +    if (virgl_renderer_init(v, flags, &venus_callbacks)) {
 +        error_setg(errp, "the Vulkan renderer did not start");
@@ -670,6 +985,7 @@ diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 +
 +    virtio_gpu_device_realize(qdev, errp);
 +    if (!*errp) {
++        shm_display_set_blob_release_cb(venus_blob_released, v);
 +        return;
 +    }
 +
@@ -717,8 +1033,10 @@ diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 +DEFINE_TYPES(venus_types)
 diff -ruN a/include/hw/virtio/virtio-gpu-venus.h b/include/hw/virtio/virtio-gpu-venus.h
 --- a/include/hw/virtio/virtio-gpu-venus.h
+
 +++ b/include/hw/virtio/virtio-gpu-venus.h
-@@ -0,0 +1,26 @@
+
+@@ -0,0 +1,37 @@
 +/*
 + * virtio-gpu with Vulkan for the guest, for hosts without OpenGL
 + *
@@ -733,11 +1051,22 @@ diff -ruN a/include/hw/virtio/virtio-gpu-venus.h b/include/hw/virtio/virtio-gpu-
 +#define TYPE_VIRTIO_GPU_VENUS "virtio-gpu-venus-device"
 +OBJECT_DECLARE_SIMPLE_TYPE(VirtIOGPUVenus, VIRTIO_GPU_VENUS)
 +
++typedef struct VenusScanoutBlob {
++    uint32_t resource_id;
++    uint32_t width;
++    uint32_t height;
++    uint32_t stride;
++    uint32_t offset;
++    uint32_t format;
++} VenusScanoutBlob;
++
 +struct VirtIOGPUVenus {
 +    VirtIOGPU parent_obj;
 +
 +    GHashTable *contexts;
 +    GHashTable *blobs;
++    uint32_t next_wire_id;
++    VenusScanoutBlob scanout_blob[VIRTIO_GPU_MAX_SCANOUTS];
 +
 +    /* Passed fences, on their way from the renderer's threads. */
 +    QEMUBH *fence_bh;
@@ -745,9 +1074,80 @@ diff -ruN a/include/hw/virtio/virtio-gpu-venus.h b/include/hw/virtio/virtio-gpu-
 +};
 +
 +#endif
+diff -ruN a/include/ui/shm-display.h b/include/ui/shm-display.h
+--- a/include/ui/shm-display.h
+
++++ b/include/ui/shm-display.h
+
+@@ -0,0 +1,39 @@
++/*
++ * Shared-memory display bridge for zero-copy HOST3D blob scanout
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef UI_SHM_DISPLAY_H
++#define UI_SHM_DISPLAY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* True when a shm-display device is realized in this QEMU instance. */
++bool shm_display_active(void);
++
++/*
++ * Publish a HOST3D POSIX shm blob frame directly to the viewer with zero copy.
++ * fd is borrowed; shm-display duplicates it when caching the blob for reconnects.
++ * format: 0 = RGBA/RGBX, 1 = BGRA/BGRX.
++ */
++void shm_display_publish_blob(uint32_t wire_id, int fd, uint64_t size,
++                              uint32_t width, uint32_t height,
++                              uint32_t stride, uint32_t offset,
++                              uint32_t format,
++                              uint32_t dirty_top, uint32_t dirty_bot);
++
++/* Notify the viewer that a blob is being destroyed and drop its cached fd. */
++void shm_display_blob_destroy(uint32_t wire_id);
++
++/* Leave blob scanout mode (e.g. scanout disabled or switched back to 2D). */
++void shm_display_clear_active_blob(void);
++
++/* True while the connected viewer has unacknowledged BLOB_FRAME reads in flight. */
++bool shm_display_blob_busy(void);
++
++/* Register callback invoked when in-flight blob reads drain to 0 (or viewer drops). */
++void shm_display_set_blob_release_cb(void (*cb)(void *opaque), void *opaque);
++
++#endif
+diff -ruN a/iothread.c b/iothread.c
+--- a/iothread.c
+
++++ b/iothread.c
+
+@@ -25,10 +25,18 @@
+ #include "qemu/error-report.h"
+ #include "qemu/rcu.h"
+ #include "qemu/main-loop.h"
++#ifdef __APPLE__
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
+ 
+ static void *iothread_run(void *opaque)
+ {
+     IOThread *iothread = opaque;
++
++#ifdef __APPLE__
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+ 
+     rcu_register_thread();
+     /*
 diff -ruN a/ui/meson.build b/ui/meson.build
 --- a/ui/meson.build
+
 +++ b/ui/meson.build
+
 @@ -200,3 +200,7 @@
  endif
  
@@ -758,16 +1158,22 @@ diff -ruN a/ui/meson.build b/ui/meson.build
 +endif
 diff -ruN a/ui/shm-display.c b/ui/shm-display.c
 --- a/ui/shm-display.c
+
 +++ b/ui/shm-display.c
-@@ -0,0 +1,256 @@
+
+@@ -0,0 +1,894 @@
 +/*
 + * A display for a program on the same machine, through shared memory
 + *
-+ * -device shm-display,path=PATH listens on a UNIX socket for one viewer. The
-+ * picture is in the file PATH.N, whose number changes with its size. For every
-+ * frame the viewer gets a ShmFrame, and it answers with any byte once it has
-+ * taken the picture. Until then the file does not change; what the guest draws
-+ * meanwhile is in the next frame. Nothing waits for a refresh timer.
++ * -device shm-display,path=PATH listens on a UNIX stream socket for one viewer.
++ *
++ * Two frame transport modes share the 48-byte ShmMsg / 8-byte ShmAck protocol:
++ * 1. Fallback 2D ring: 3 POSIX shm_open + immediate shm_unlink RAM buffers sent
++ *    once on connect/resize (RING_INIT via SCM_RIGHTS), updated with per-slot
++ *    dirty tracking and coalesced memcpy (RING_FRAME), released via RING_RELEASE.
++ * 2. Zero-copy HOST3D blob scanout: POSIX shm fds exported from virtio-gpu-venus
++ *    are sent once per blob (BLOB_ADD via SCM_RIGHTS), then flipped with a 48-byte
++ *    BLOB_FRAME (zero memcpy under BQL), retired via BLOB_RELEASE / BLOB_DEL.
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -778,26 +1184,90 @@ diff -ruN a/ui/shm-display.c b/ui/shm-display.c
 +#include "qemu/main-loop.h"
 +#include "qemu/module.h"
 +#include "qemu/sockets.h"
++#include "qemu/timer.h"
 +#include "hw/core/qdev-properties.h"
 +#include "ui/console.h"
++#include "ui/shm-display.h"
 +#include "ui/surface.h"
 +
++#include <fcntl.h>
 +#include <sys/mman.h>
++#include <sys/socket.h>
++#ifdef __APPLE__
++#include <mach/mach_init.h>
++#include <mach/task.h>
++#include <mach/task_policy.h>
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
 +
 +#define TYPE_SHM_DISPLAY "shm-display"
 +OBJECT_DECLARE_SIMPLE_TYPE(ShmDisplay, SHM_DISPLAY)
 +
-+#define SHM_FRAME_MAGIC 0x4d52464d /* "MFRM" */
++#define SHM_RING_SLOTS 3
++#define SHM_OUTQ_CAP   64
 +
-+/* In the byte order of the machine. Pixels are 32 bit, as the guest has them. */
-+typedef struct ShmFrame {
-+    uint32_t magic;
-+    uint32_t file;
++enum {
++    SHM_MSG_RING_INIT  = 1,
++    SHM_MSG_RING_FRAME = 2,
++    SHM_MSG_BLOB_ADD   = 3,
++    SHM_MSG_BLOB_FRAME = 4,
++    SHM_MSG_BLOB_DEL   = 5,
++};
++
++enum {
++    SHM_ACK_RING_RELEASE = 1,
++    SHM_ACK_BLOB_RELEASE = 2,
++};
++
++#define SHM_MSG_FLAG_HAS_FD (1u << 0)
++
++typedef struct ShmMsg {
++    uint32_t kind;
++    uint32_t id;
 +    uint32_t width;
 +    uint32_t height;
 +    uint32_t stride;
-+    uint32_t sequence;
-+} ShmFrame;
++    uint32_t offset;
++    uint32_t format;
++    uint32_t dirty_top;
++    uint32_t dirty_bot;
++    uint32_t flags;
++    uint64_t size;
++} ShmMsg;
++QEMU_BUILD_BUG_ON(sizeof(ShmMsg) != 48);
++
++typedef struct ShmAck {
++    uint32_t kind;
++    uint32_t id;
++} ShmAck;
++QEMU_BUILD_BUG_ON(sizeof(ShmAck) != 8);
++
++typedef struct ShmOutItem {
++    ShmMsg msg;
++    int fd;
++    size_t sent;
++} ShmOutItem;
++
++typedef struct ShmRingSlot {
++    int fd;
++    void *pixels;
++    size_t size;
++    bool busy;
++    int top, bottom;
++} ShmRingSlot;
++
++typedef struct ShmBlobEntry {
++    uint32_t wire_id;
++    int fd;
++    uint64_t size;
++    uint32_t width;
++    uint32_t height;
++    uint32_t stride;
++    uint32_t offset;
++    uint32_t format;
++    bool sent_to_viewer;
++} ShmBlobEntry;
 +
 +struct ShmDisplay {
 +    DeviceState parent_obj;
@@ -808,116 +1278,657 @@ diff -ruN a/ui/shm-display.c b/ui/shm-display.c
 +
 +    int listener;
 +    int viewer;
-+    bool taken;             /* the viewer is done with the last frame */
 +
-+    ShmFrame frame;
-+    void *pixels;
-+    size_t size;
-+    int top, bottom;        /* rows that differ from the file */
++    /* Non-blocking outgoing message queue (preserves FIFO + SCM_RIGHTS). */
++    ShmOutItem outq[SHM_OUTQ_CAP];
++    uint32_t out_head;
++    uint32_t out_count;
++
++    /* Partial read buffer for 8-byte ShmAck packets. */
++    uint8_t ack_buf[sizeof(ShmAck)];
++    size_t ack_len;
++
++    /* 3-slot RAM ring for 2D fallback display surfaces. */
++    ShmRingSlot ring[SHM_RING_SLOTS];
++    uint32_t ring_width;
++    uint32_t ring_height;
++    uint32_t ring_stride;
++    uint32_t ring_gen;
++    uint32_t ring_next;
++    bool ring_sent;
++
++    /* Zero-copy HOST3D blob tracking. */
++    GHashTable *blobs;
++    uint32_t active_blob_id;
++    bool blob_mode;
++    uint32_t blob_inflight;
++    QEMUTimer *blob_release_timer;
 +};
++
++static ShmDisplay *g_shm_display;
++static void (*g_blob_release_cb)(void *opaque);
++static void *g_blob_release_opaque;
++
++static void shm_viewer_answers(void *opaque);
++static void shm_viewer_writable(void *opaque);
++
++static void shm_notify_blob_idle(ShmDisplay *s)
++{
++    if (s->blob_release_timer) {
++        timer_del(s->blob_release_timer);
++    }
++    if (g_blob_release_cb) {
++        g_blob_release_cb(g_blob_release_opaque);
++    }
++}
++
++static void shm_blob_timeout(void *opaque)
++{
++    ShmDisplay *s = opaque;
++
++    s->blob_inflight = 0;
++    shm_notify_blob_idle(s);
++}
++
++static void shm_outq_clear(ShmDisplay *s)
++{
++    while (s->out_count > 0) {
++        ShmOutItem *it = &s->outq[s->out_head];
++        if (it->fd >= 0) {
++            close(it->fd);
++            it->fd = -1;
++        }
++        s->out_head = (s->out_head + 1) % SHM_OUTQ_CAP;
++        s->out_count--;
++    }
++    s->out_head = 0;
++}
++
++static void shm_reset_viewer_blobs(gpointer key, gpointer value, gpointer opaque)
++{
++    ShmBlobEntry *e = value;
++    e->sent_to_viewer = false;
++}
 +
 +static void shm_hang_up(ShmDisplay *s)
 +{
++    bool was_busy = s->blob_inflight > 0;
++
++    shm_outq_clear(s);
++    s->ack_len = 0;
++    s->ring_sent = false;
++    s->blob_inflight = 0;
++    if (s->blob_release_timer) {
++        timer_del(s->blob_release_timer);
++    }
++    for (int i = 0; i < SHM_RING_SLOTS; i++) {
++        s->ring[i].busy = false;
++    }
++    if (s->blobs) {
++        g_hash_table_foreach(s->blobs, shm_reset_viewer_blobs, NULL);
++    }
 +    if (s->viewer >= 0) {
 +        qemu_set_fd_handler(s->viewer, NULL, NULL, NULL);
 +        close(s->viewer);
 +        s->viewer = -1;
 +    }
-+}
-+
-+static void shm_drop_file(ShmDisplay *s)
-+{
-+    if (s->pixels) {
-+        g_autofree char *name = g_strdup_printf("%s.%u", s->path, s->frame.file);
-+
-+        munmap(s->pixels, s->size);
-+        unlink(name);
-+        s->pixels = NULL;
++    if (was_busy) {
++        shm_notify_blob_idle(s);
 +    }
 +}
 +
-+static bool shm_new_file(ShmDisplay *s, uint32_t width, uint32_t height)
++static void shm_update_fd_handlers(ShmDisplay *s)
 +{
-+    g_autofree char *name = NULL;
-+    int fd;
++    if (s->viewer < 0) {
++        return;
++    }
++    qemu_set_fd_handler(s->viewer, shm_viewer_answers,
++                        s->out_count > 0 ? shm_viewer_writable : NULL, s);
++}
 +
-+    shm_drop_file(s);
-+    s->frame.file++;
-+    s->frame.width = width;
-+    s->frame.height = height;
-+    s->frame.stride = width * 4;
-+    s->size = (size_t)s->frame.stride * height;
++/*
++ * Try to transmit one queued item (non-blocking).
++ * Returns 1 if fully sent, 0 if EAGAIN (keep in queue), -1 on fatal error.
++ */
++static int shm_try_send_item(int sock, ShmOutItem *it)
++{
++    while (it->sent < sizeof(ShmMsg)) {
++        struct iovec iov = {
++            .iov_base = (uint8_t *)&it->msg + it->sent,
++            .iov_len = sizeof(ShmMsg) - it->sent,
++        };
++        struct msghdr hdr = {
++            .msg_iov = &iov,
++            .msg_iovlen = 1,
++        };
++        union {
++            char buf[CMSG_SPACE(sizeof(int))];
++            struct cmsghdr align;
++        } ctrl;
++        bool attaching_fd = (it->fd >= 0 && it->sent == 0);
 +
-+    name = g_strdup_printf("%s.%u", s->path, s->frame.file);
-+    fd = open(name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-+    if (fd < 0) {
++        if (attaching_fd) {
++            memset(&ctrl, 0, sizeof(ctrl));
++            hdr.msg_control = ctrl.buf;
++            hdr.msg_controllen = CMSG_SPACE(sizeof(int));
++            struct cmsghdr *cmsg = CMSG_FIRSTHDR(&hdr);
++            cmsg->cmsg_level = SOL_SOCKET;
++            cmsg->cmsg_type = SCM_RIGHTS;
++            cmsg->cmsg_len = CMSG_LEN(sizeof(int));
++            memcpy(CMSG_DATA(cmsg), &it->fd, sizeof(int));
++        }
++
++        ssize_t n;
++        do {
++            n = sendmsg(sock, &hdr, 0);
++        } while (n < 0 && errno == EINTR);
++
++        if (n > 0) {
++            if (attaching_fd) {
++                close(it->fd);
++                it->fd = -1;
++            }
++            it->sent += (size_t)n;
++            continue;
++        }
++        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++            return 0;
++        }
++        return -1;
++    }
++    return 1;
++}
++
++static bool shm_enqueue_msg(ShmDisplay *s, const ShmMsg *msg, int fd)
++{
++    int dup_fd = -1;
++
++    if (s->viewer < 0) {
 +        return false;
 +    }
-+    if (ftruncate(fd, s->size) == 0) {
-+        s->pixels = mmap(NULL, s->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-+        if (s->pixels == MAP_FAILED) {
-+            s->pixels = NULL;
++    if (fd >= 0) {
++        dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++        if (dup_fd < 0) {
++            return false;
 +        }
 +    }
-+    close(fd);
-+    if (!s->pixels) {
-+        unlink(name);
++
++    if (s->out_count == 0) {
++        ShmOutItem immediate = {
++            .msg = *msg,
++            .fd = dup_fd,
++            .sent = 0,
++        };
++        int r = shm_try_send_item(s->viewer, &immediate);
++        if (r > 0) {
++            if (immediate.fd >= 0) {
++                close(immediate.fd);
++            }
++            return true;
++        }
++        if (r < 0) {
++            if (immediate.fd >= 0) {
++                close(immediate.fd);
++            }
++            shm_hang_up(s);
++            return false;
++        }
++        s->outq[0] = immediate;
++        s->out_head = 0;
++        s->out_count = 1;
++        shm_update_fd_handlers(s);
++        return true;
++    }
++
++    if (s->out_count >= SHM_OUTQ_CAP) {
++        if (dup_fd >= 0) {
++            close(dup_fd);
++        }
++        shm_hang_up(s);
 +        return false;
 +    }
-+    s->top = 0;
-+    s->bottom = height;
++
++    uint32_t tail = (s->out_head + s->out_count) % SHM_OUTQ_CAP;
++    s->outq[tail] = (ShmOutItem){
++        .msg = *msg,
++        .fd = dup_fd,
++        .sent = 0,
++    };
++    s->out_count++;
++    shm_update_fd_handlers(s);
 +    return true;
 +}
 +
-+static void shm_publish(ShmDisplay *s)
++static void shm_viewer_writable(void *opaque)
++{
++    ShmDisplay *s = opaque;
++
++    while (s->viewer >= 0 && s->out_count > 0) {
++        ShmOutItem *it = &s->outq[s->out_head];
++        int r = shm_try_send_item(s->viewer, it);
++        if (r > 0) {
++            if (it->fd >= 0) {
++                close(it->fd);
++                it->fd = -1;
++            }
++            s->out_head = (s->out_head + 1) % SHM_OUTQ_CAP;
++            s->out_count--;
++        } else if (r == 0) {
++            return;
++        } else {
++            shm_hang_up(s);
++            return;
++        }
++    }
++    shm_update_fd_handlers(s);
++}
++
++static int shm_create_ram_fd(ShmDisplay *s, size_t size, int slot)
++{
++    for (int attempt = 0; attempt < 32; attempt++) {
++        char name[32];
++        snprintf(name, sizeof(name), "/mm-%d-%x-%d",
++                 (int)getpid(), s->ring_gen + attempt, slot);
++        /* macOS shm_open rejects O_CLOEXEC; set FD_CLOEXEC right afterwards. */
++        int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
++        if (fd >= 0) {
++            fcntl(fd, F_SETFD, FD_CLOEXEC);
++            shm_unlink(name);
++            if (ftruncate(fd, (off_t)size) == 0) {
++                return fd;
++            }
++            close(fd);
++            return -1;
++        }
++        if (errno != EEXIST) {
++            return -1;
++        }
++    }
++    return -1;
++}
++
++static void shm_drop_ring(ShmDisplay *s)
++{
++    for (int i = 0; i < SHM_RING_SLOTS; i++) {
++        if (s->ring[i].pixels) {
++            munmap(s->ring[i].pixels, s->ring[i].size);
++            s->ring[i].pixels = NULL;
++        }
++        if (s->ring[i].fd >= 0) {
++            close(s->ring[i].fd);
++            s->ring[i].fd = -1;
++        }
++        s->ring[i].size = 0;
++        s->ring[i].busy = false;
++        s->ring[i].top = INT_MAX;
++        s->ring[i].bottom = 0;
++    }
++    s->ring_width = 0;
++    s->ring_height = 0;
++    s->ring_stride = 0;
++    s->ring_sent = false;
++    s->ring_next = 0;
++}
++
++static bool shm_alloc_ring(ShmDisplay *s, uint32_t width, uint32_t height)
++{
++    const size_t page = qemu_real_host_page_size();
++    const uint32_t stride = QEMU_ALIGN_UP(width * 4, 16);
++    const size_t size = QEMU_ALIGN_UP((size_t)stride * height, page);
++
++    shm_drop_ring(s);
++    s->ring_gen++;
++
++    for (int i = 0; i < SHM_RING_SLOTS; i++) {
++        int fd = shm_create_ram_fd(s, size, i);
++        if (fd < 0) {
++            shm_drop_ring(s);
++            return false;
++        }
++        void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        if (ptr == MAP_FAILED) {
++            close(fd);
++            shm_drop_ring(s);
++            return false;
++        }
++        s->ring[i].fd = fd;
++        s->ring[i].pixels = ptr;
++        s->ring[i].size = size;
++        s->ring[i].busy = false;
++        s->ring[i].top = 0;
++        s->ring[i].bottom = (int)height;
++    }
++
++    s->ring_width = width;
++    s->ring_height = height;
++    s->ring_stride = stride;
++    s->ring_next = 0;
++    s->ring_sent = false;
++    return true;
++}
++
++static bool shm_send_ring_init(ShmDisplay *s)
++{
++    if (s->viewer < 0 || !s->ring_width || !s->ring_height) {
++        return false;
++    }
++    for (int i = 0; i < SHM_RING_SLOTS; i++) {
++        ShmMsg msg = {
++            .kind = SHM_MSG_RING_INIT,
++            .id = (uint32_t)i,
++            .width = s->ring_width,
++            .height = s->ring_height,
++            .stride = s->ring_stride,
++            .offset = 0,
++            .format = 0,
++            .dirty_top = 0,
++            .dirty_bot = s->ring_height,
++            .flags = SHM_MSG_FLAG_HAS_FD,
++            .size = (uint64_t)s->ring[i].size,
++        };
++        if (!shm_enqueue_msg(s, &msg, s->ring[i].fd)) {
++            return false;
++        }
++    }
++    s->ring_sent = true;
++    return true;
++}
++
++static void shm_mark_ring_dirty(ShmDisplay *s, int y0, int y1)
++{
++    if (y0 >= y1) {
++        return;
++    }
++    for (int i = 0; i < SHM_RING_SLOTS; i++) {
++        s->ring[i].top = MIN(s->ring[i].top, y0);
++        s->ring[i].bottom = MAX(s->ring[i].bottom, y1);
++    }
++}
++
++static void shm_publish_ring(ShmDisplay *s)
 +{
 +    DisplaySurface *surface = s->surface;
 +    int width, height;
 +
-+    if (s->viewer < 0 || !s->taken || !surface || s->top >= s->bottom ||
++    if (s->viewer < 0 || s->blob_mode || !surface ||
 +        surface_bits_per_pixel(surface) != 32) {
 +        return;
 +    }
 +    width = surface_width(surface);
 +    height = surface_height(surface);
-+    if ((!s->pixels || width != s->frame.width || height != s->frame.height) &&
-+        !shm_new_file(s, width, height)) {
-+        error_report("shm-display: no memory for the picture: %s", strerror(errno));
-+        shm_hang_up(s);
++    if (width <= 0 || height <= 0) {
 +        return;
 +    }
 +
-+    for (int y = s->top; y < MIN(s->bottom, height); y++) {
-+        memcpy((uint8_t *)s->pixels + (size_t)y * s->frame.stride,
-+               (uint8_t *)surface_data(surface) + (size_t)y * surface_stride(surface),
-+               s->frame.stride);
++    if ((uint32_t)width != s->ring_width || (uint32_t)height != s->ring_height) {
++        if (!shm_alloc_ring(s, (uint32_t)width, (uint32_t)height)) {
++            error_report("shm-display: failed to allocate RAM ring: %s",
++                         strerror(errno));
++            shm_hang_up(s);
++            return;
++        }
 +    }
-+    s->top = INT_MAX;
-+    s->bottom = 0;
-+    s->frame.sequence++;
-+    s->taken = false;
-+    if (send(s->viewer, &s->frame, sizeof(s->frame), 0) != sizeof(s->frame)) {
-+        shm_hang_up(s);
++    if (!s->ring_sent && !shm_send_ring_init(s)) {
++        return;
++    }
++
++    int slot = -1;
++    for (int k = 0; k < SHM_RING_SLOTS; k++) {
++        int cand = (int)((s->ring_next + (uint32_t)k) % SHM_RING_SLOTS);
++        if (!s->ring[cand].busy && s->ring[cand].top < s->ring[cand].bottom) {
++            slot = cand;
++            break;
++        }
++    }
++    if (slot < 0) {
++        return;
++    }
++
++    ShmRingSlot *rs = &s->ring[slot];
++    int y0 = MAX(rs->top, 0);
++    int y1 = MIN(rs->bottom, height);
++    if (y0 >= y1) {
++        rs->top = INT_MAX;
++        rs->bottom = 0;
++        return;
++    }
++
++    const int src_stride = surface_stride(surface);
++    const uint8_t *src = (const uint8_t *)surface_data(surface);
++    uint8_t *dst = (uint8_t *)rs->pixels;
++
++    if ((uint32_t)src_stride == s->ring_stride) {
++        memcpy(dst + (size_t)y0 * s->ring_stride,
++               src + (size_t)y0 * src_stride,
++               (size_t)(y1 - y0) * s->ring_stride);
++    } else {
++        const size_t row_bytes = MIN((size_t)width * 4, (size_t)s->ring_stride);
++        for (int y = y0; y < y1; y++) {
++            memcpy(dst + (size_t)y * s->ring_stride,
++                   src + (size_t)y * src_stride,
++                   row_bytes);
++        }
++    }
++
++    rs->top = INT_MAX;
++    rs->bottom = 0;
++    rs->busy = true;
++    s->ring_next = ((uint32_t)slot + 1) % SHM_RING_SLOTS;
++
++    ShmMsg msg = {
++        .kind = SHM_MSG_RING_FRAME,
++        .id = (uint32_t)slot,
++        .width = (uint32_t)width,
++        .height = (uint32_t)height,
++        .stride = s->ring_stride,
++        .offset = 0,
++        .format = 0,
++        .dirty_top = (uint32_t)y0,
++        .dirty_bot = (uint32_t)y1,
++        .flags = 0,
++        .size = (uint64_t)rs->size,
++    };
++    shm_enqueue_msg(s, &msg, -1);
++}
++
++static void shm_send_blob_frame(ShmDisplay *s, ShmBlobEntry *e,
++                                uint32_t dirty_top, uint32_t dirty_bot)
++{
++    if (s->viewer < 0 || !e) {
++        return;
++    }
++    if (!e->sent_to_viewer) {
++        ShmMsg add = {
++            .kind = SHM_MSG_BLOB_ADD,
++            .id = e->wire_id,
++            .width = e->width,
++            .height = e->height,
++            .stride = e->stride,
++            .offset = e->offset,
++            .format = e->format,
++            .dirty_top = 0,
++            .dirty_bot = e->height,
++            .flags = SHM_MSG_FLAG_HAS_FD,
++            .size = e->size,
++        };
++        if (!shm_enqueue_msg(s, &add, e->fd)) {
++            return;
++        }
++        e->sent_to_viewer = true;
++    }
++
++    ShmMsg frame = {
++        .kind = SHM_MSG_BLOB_FRAME,
++        .id = e->wire_id,
++        .width = e->width,
++        .height = e->height,
++        .stride = e->stride,
++        .offset = e->offset,
++        .format = e->format,
++        .dirty_top = dirty_top,
++        .dirty_bot = dirty_bot,
++        .flags = 0,
++        .size = e->size,
++    };
++    if (shm_enqueue_msg(s, &frame, -1)) {
++        s->blob_inflight++;
++        if (s->blob_release_timer) {
++            timer_mod(s->blob_release_timer,
++                      qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 100);
++        }
 +    }
 +}
 +
-+static void shm_all_changed(ShmDisplay *s)
++static void shm_blob_entry_free(gpointer value)
 +{
-+    s->top = 0;
-+    s->bottom = INT_MAX;
++    ShmBlobEntry *e = value;
++    if (e->fd >= 0) {
++        close(e->fd);
++    }
++    g_free(e);
++}
++
++bool shm_display_active(void)
++{
++    return g_shm_display != NULL;
++}
++
++void shm_display_publish_blob(uint32_t wire_id, int fd, uint64_t size,
++                              uint32_t width, uint32_t height,
++                              uint32_t stride, uint32_t offset,
++                              uint32_t format,
++                              uint32_t dirty_top, uint32_t dirty_bot)
++{
++    ShmDisplay *s = g_shm_display;
++    ShmBlobEntry *e;
++
++    if (!s || fd < 0 || !wire_id || !width || !height) {
++        return;
++    }
++
++    e = g_hash_table_lookup(s->blobs, GUINT_TO_POINTER(wire_id));
++    if (!e) {
++        int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++        if (dup_fd < 0) {
++            return;
++        }
++        e = g_new0(ShmBlobEntry, 1);
++        e->wire_id = wire_id;
++        e->fd = dup_fd;
++        e->size = size;
++        g_hash_table_insert(s->blobs, GUINT_TO_POINTER(wire_id), e);
++    }
++
++    e->width = width;
++    e->height = height;
++    e->stride = stride;
++    e->offset = offset;
++    e->format = format;
++
++    s->active_blob_id = wire_id;
++    s->blob_mode = true;
++    shm_send_blob_frame(s, e, dirty_top, dirty_bot);
++}
++
++void shm_display_blob_destroy(uint32_t wire_id)
++{
++    ShmDisplay *s = g_shm_display;
++    ShmBlobEntry *e;
++
++    if (!s || !wire_id) {
++        return;
++    }
++    if (s->active_blob_id == wire_id) {
++        s->active_blob_id = 0;
++    }
++    e = g_hash_table_lookup(s->blobs, GUINT_TO_POINTER(wire_id));
++    if (!e) {
++        return;
++    }
++    if (s->viewer >= 0 && e->sent_to_viewer) {
++        ShmMsg del = {
++            .kind = SHM_MSG_BLOB_DEL,
++            .id = wire_id,
++        };
++        shm_enqueue_msg(s, &del, -1);
++    }
++    g_hash_table_remove(s->blobs, GUINT_TO_POINTER(wire_id));
++}
++
++void shm_display_clear_active_blob(void)
++{
++    ShmDisplay *s = g_shm_display;
++
++    if (!s) {
++        return;
++    }
++    s->active_blob_id = 0;
++    s->blob_mode = false;
++    shm_mark_ring_dirty(s, 0, INT_MAX);
++    shm_publish_ring(s);
++}
++
++bool shm_display_blob_busy(void)
++{
++    ShmDisplay *s = g_shm_display;
++
++    return s && s->viewer >= 0 && s->blob_inflight > 0;
++}
++
++void shm_display_set_blob_release_cb(void (*cb)(void *opaque), void *opaque)
++{
++    g_blob_release_cb = cb;
++    g_blob_release_opaque = opaque;
 +}
 +
 +static void shm_viewer_answers(void *opaque)
 +{
 +    ShmDisplay *s = opaque;
-+    char bytes[16];
-+    ssize_t n = recv(s->viewer, bytes, sizeof(bytes), 0);
++    uint8_t buf[64];
 +
-+    if (n > 0) {
-+        s->taken = true;
-+        shm_publish(s);
-+    } else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
++    for (;;) {
++        ssize_t n = recv(s->viewer, buf, sizeof(buf), 0);
++        if (n > 0) {
++            size_t pos = 0;
++            while (pos < (size_t)n) {
++                size_t need = sizeof(ShmAck) - s->ack_len;
++                size_t take = MIN(need, (size_t)n - pos);
++                memcpy(s->ack_buf + s->ack_len, buf + pos, take);
++                s->ack_len += take;
++                pos += take;
++
++                if (s->ack_len == sizeof(ShmAck)) {
++                    ShmAck ack;
++                    memcpy(&ack, s->ack_buf, sizeof(ack));
++                    s->ack_len = 0;
++                    if (ack.kind == SHM_ACK_RING_RELEASE &&
++                        ack.id < SHM_RING_SLOTS) {
++                        s->ring[ack.id].busy = false;
++                        shm_publish_ring(s);
++                    } else if (ack.kind == SHM_ACK_BLOB_RELEASE) {
++                        if (s->blob_inflight > 0) {
++                            s->blob_inflight--;
++                        }
++                        if (s->blob_inflight == 0) {
++                            shm_notify_blob_idle(s);
++                        }
++                    }
++                }
++            }
++            continue;
++        }
++        if (n == 0) {
++            shm_hang_up(s);
++            return;
++        }
++        if (errno == EINTR) {
++            continue;
++        }
++        if (errno == EAGAIN || errno == EWOULDBLOCK) {
++            return;
++        }
 +        shm_hang_up(s);
++        return;
 +    }
 +}
 +
@@ -939,19 +1950,30 @@ diff -ruN a/ui/shm-display.c b/ui/shm-display.c
 +    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &(int){ 1 }, sizeof(int));
 +#endif
 +    s->viewer = fd;
-+    s->taken = true;
-+    qemu_set_fd_handler(fd, shm_viewer_answers, NULL, s);
-+    shm_all_changed(s);
-+    shm_publish(s);
++    shm_update_fd_handlers(s);
++
++    if (s->blob_mode && s->active_blob_id) {
++        ShmBlobEntry *e = g_hash_table_lookup(
++            s->blobs, GUINT_TO_POINTER(s->active_blob_id));
++        if (e) {
++            shm_send_blob_frame(s, e, 0, e->height);
++            return;
++        }
++    }
++
++    shm_mark_ring_dirty(s, 0, INT_MAX);
++    shm_publish_ring(s);
 +}
 +
 +static void shm_gfx_update(DisplayChangeListener *dcl, int x, int y, int w, int h)
 +{
 +    ShmDisplay *s = container_of(dcl, ShmDisplay, dcl);
 +
-+    s->top = MIN(s->top, MAX(y, 0));
-+    s->bottom = MAX(s->bottom, y + h);
-+    shm_publish(s);
++    if (s->blob_mode) {
++        return;
++    }
++    shm_mark_ring_dirty(s, MAX(y, 0), y + h);
++    shm_publish_ring(s);
 +}
 +
 +static void shm_gfx_switch(DisplayChangeListener *dcl, DisplaySurface *surface)
@@ -959,8 +1981,11 @@ diff -ruN a/ui/shm-display.c b/ui/shm-display.c
 +    ShmDisplay *s = container_of(dcl, ShmDisplay, dcl);
 +
 +    s->surface = surface;
-+    shm_all_changed(s);
-+    shm_publish(s);
++    if (s->blob_mode) {
++        return;
++    }
++    shm_mark_ring_dirty(s, 0, INT_MAX);
++    shm_publish_ring(s);
 +}
 +
 +static const DisplayChangeListenerOps shm_ops = {
@@ -979,14 +2004,29 @@ diff -ruN a/ui/shm-display.c b/ui/shm-display.c
 +                              : "path must be set");
 +        return;
 +    }
++#ifdef __APPLE__
++    {
++        task_category_policy_data_t policy = { TASK_FOREGROUND_APPLICATION };
++        task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY,
++                        (task_policy_t)&policy, TASK_CATEGORY_POLICY_COUNT);
++        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++    }
++#endif
 +    s->listener = unix_listen(s->path, errp);
 +    if (s->listener < 0) {
 +        return;
 +    }
 +    s->viewer = -1;
-+    s->frame.magic = SHM_FRAME_MAGIC;
++    for (int i = 0; i < SHM_RING_SLOTS; i++) {
++        s->ring[i].fd = -1;
++        s->ring[i].top = INT_MAX;
++        s->ring[i].bottom = 0;
++    }
++    s->blobs = g_hash_table_new_full(NULL, NULL, NULL, shm_blob_entry_free);
++    s->blob_release_timer = timer_new_ms(QEMU_CLOCK_REALTIME, shm_blob_timeout, s);
 +    s->dcl.ops = &shm_ops;
 +    s->dcl.con = con;
++    g_shm_display = s;
 +    qemu_console_register_listener(con, &s->dcl, &shm_ops);
 +    qemu_set_fd_handler(s->listener, shm_viewer_comes, NULL, s);
 +}
