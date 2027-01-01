@@ -51,6 +51,8 @@ final class GuestSound {
             self.queue.async {self.finish()}
         }
     }
+    /// For an output that macOS cannot turn down.
+    func loudness(_ gain:Float) {queue.async {self.engine.mainMixerNode.outputVolume=gain}}
     func close() {
         shutdown(fd,SHUT_RDWR)
         queue.async {self.finish()}

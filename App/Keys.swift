@@ -1,18 +1,6 @@
 import AppKit
 import SwiftUI
 
-// macOS virtual key code -> Linux EV_KEY. Physical positions, independent of IME.
-let evKeys: [UInt16:Int] = [
- 0:30,1:31,2:32,3:33,4:35,5:34,6:44,7:45,8:46,9:47,10:86,11:48,12:16,13:17,14:18,15:19,
- 16:21,17:20,18:2,19:3,20:4,21:5,22:7,23:6,24:13,25:10,26:8,27:12,28:9,29:11,30:27,31:24,
- 32:22,33:26,34:23,35:25,36:28,37:38,38:36,39:40,40:37,41:39,42:43,43:51,44:53,45:49,46:50,
- 47:52,48:15,49:57,50:41,51:14,53:1,54:126,55:125,56:42,57:58,58:56,59:29,60:54,61:100,62:97,
- 63:464,64:187,65:83,67:55,69:78,71:69,75:98,76:96,78:74,79:188,80:189,81:117,82:82,83:79,
- 84:80,85:81,86:75,87:76,88:77,89:71,90:190,91:72,92:73,93:124,94:89,95:121,96:63,97:64,
- 98:65,99:61,100:66,101:67,102:123,103:87,104:122,105:183,106:186,107:184,109:68,111:88,
- 113:185,114:110,115:102,116:104,117:111,118:62,119:107,120:60,121:109,122:59,123:105,124:106,125:108,126:103
-]
-
 struct KeyProbe: NSViewRepresentable {
     let report: (String)->Void
     func makeNSView(context: Context) -> Pad {
@@ -80,8 +68,9 @@ struct DesktopPanel: NSViewRepresentable {
         ]
 
         weak var session:Session?
-        private var pressed=Set<UInt16>()
-        private var cmdPressed=Set<UInt16>()
+        private var keys=MacKeys()
+        // Keys that wait until HarmonyOS has the text that is about to be pasted.
+        private var waiting:[MacKeys.Output]?
         private var active=false
         private var lastScroll:TimeInterval=0
         private var area:NSTrackingArea?
@@ -267,7 +256,7 @@ struct DesktopPanel: NSViewRepresentable {
         }
 
         private func button(_ i:Int,_ down:Bool) {
-            if down { buttons.insert(i) } else if buttons.remove(i)==nil {return}
+            if down { buttons.insert(i); emit(keys.click()) } else if buttons.remove(i)==nil {return}
             session?.inputChannel.sendButton(button:UInt16(i),down:down)
         }
 
@@ -380,13 +369,7 @@ struct DesktopPanel: NSViewRepresentable {
                 appliedCursor=nil
                 NSCursor.arrow.set()
             }
-            for code in pressed {
-                if let key=evKeys[code], key<249 {
-                    session?.inputChannel.sendKey(code:UInt16(key),down:false)
-                }
-            }
-            pressed.removeAll()
-            cmdPressed.removeAll()
+            emit(keys.reset())
             if active { session?.send("lift"); active=false }
         }
 
@@ -394,14 +377,35 @@ struct DesktopPanel: NSViewRepresentable {
 
         // MARK: - Keyboard
 
-        private func sendEvKey(_ code:UInt16,_ down:Bool) {
-            guard let k=evKeys[code], k>0, k<249 else {return}
-            if down { pressed.insert(code) } else { pressed.remove(code) }
-            session?.inputChannel.sendKey(code:UInt16(k),down:down)
+        private func emit(_ all:[MacKeys.Output]) {
+            if waiting != nil {waiting! += all; return}
+            for (i,o) in all.enumerated() {
+                switch o {
+                case .key(let k,let down):session?.inputChannel.sendKey(code:UInt16(k),down:down)
+                case .copied:session?.clipboard?.copiedThere()
+                case .paste:
+                    guard let session else {continue}
+                    waiting=Array(all[(i+1)...])
+                    session.offerClipboard {[weak self] in
+                        guard let self,let next=self.waiting else {return}
+                        self.waiting=nil
+                        self.emit(next)
+                    }
+                    return
+                }
+            }
         }
 
-        func deliver(_ event:NSEvent,_ down:Bool) {
-            sendEvKey(event.keyCode,down)
+        private func syncModifiers(_ event:NSEvent) {
+            let raw=event.modifierFlags.rawValue
+            var held=Set<Int>()
+            for entry in Self.modifierMasks where raw & entry.mask != 0 {
+                if let key=evKeys[entry.code] {held.insert(key)}
+            }
+            // Keys from other programs may not say which side they are on.
+            for (flag,sides) in [(NSEvent.ModifierFlags.control,[29,97]),(.shift,[42,54]),(.option,[56,100]),(.command,[125,126])]
+                where event.modifierFlags.contains(flag) && held.isDisjoint(with:sides) {held.insert(sides[0])}
+            emit(keys.modifiers(held,at:event.timestamp))
         }
 
         override func performKeyEquivalent(with event:NSEvent)->Bool {
@@ -419,9 +423,10 @@ struct DesktopPanel: NSViewRepresentable {
                (event.keyCode==12 && mods==[.command]) ||
                (event.keyCode==4 && mods==[.command]) ||
                (event.keyCode==43 && mods==[.command]) {
+                keys.ignore()
                 return super.performKeyEquivalent(with:event)
             }
-            // Forward all other Cmd+* combinations directly to HarmonyOS while focused.
+            // All other shortcuts with Cmd are for HarmonyOS while it is focused.
             guard mods.contains(.command),
                   session?.acceptsInput==true,
                   !localMode,
@@ -430,24 +435,20 @@ struct DesktopPanel: NSViewRepresentable {
                 return super.performKeyEquivalent(with:event)
             }
             notifyUserInteraction()
-            let code=event.keyCode
-            if !event.isARepeat {
-                if pressed.contains(code) { sendEvKey(code,false) }
-                sendEvKey(code,true)
-                cmdPressed.insert(code)
-            }
+            syncModifiers(event)
+            emit(keys.down(event.keyCode,repeated:event.isARepeat))
             return true
         }
 
         override func keyDown(with event:NSEvent) {
             notifyUserInteraction()
-            if !event.isARepeat { deliver(event,true) }
+            syncModifiers(event)
+            emit(keys.down(event.keyCode,repeated:event.isARepeat))
         }
 
         override func keyUp(with event:NSEvent) {
             notifyUserInteraction()
-            cmdPressed.remove(event.keyCode)
-            deliver(event,false)
+            emit(keys.up(event.keyCode))
         }
 
         override func flagsChanged(with event:NSEvent) {
@@ -459,27 +460,7 @@ struct DesktopPanel: NSViewRepresentable {
                 session?.inputChannel.sendKey(code:58,down:false)
                 return
             }
-            let raw=event.modifierFlags.rawValue
-            var matched=false
-            for entry in Self.modifierMasks {
-                let isDown=(raw & entry.mask) != 0
-                let wasDown=pressed.contains(entry.code)
-                if entry.code==code { matched=true }
-                if isDown != wasDown {
-                    sendEvKey(entry.code,isDown)
-                }
-            }
-            // Release any non-modifier keys pressed while Cmd was held, since AppKit omits keyUp.
-            let cmdHeld=(raw & (0x00000008 | 0x00000010)) != 0
-            if !cmdHeld && !cmdPressed.isEmpty {
-                for keyCode in Array(cmdPressed) {
-                    if pressed.contains(keyCode) { sendEvKey(keyCode,false) }
-                }
-                cmdPressed.removeAll()
-            }
-            if !matched, evKeys[code] != nil {
-                deliver(event,!pressed.contains(code))
-            }
+            syncModifiers(event)
         }
 
         // MARK: - Touch / Scroll / Trackpad Gestures

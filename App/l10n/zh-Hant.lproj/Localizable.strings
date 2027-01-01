@@ -136,3 +136,4 @@
 "已安装此应用的另一个签名版本，请先在 HarmonyOS 中卸载它。" = "已安裝此應用程式的另一個簽名版本，請先在 HarmonyOS 中解除安裝。";
 "HarmonyOS 不信任此应用的原有签名。" = "HarmonyOS 不信任此應用程式的原有簽名。";
 "HarmonyOS 未能安装此应用。" = "HarmonyOS 未能安裝此應用程式。";
+"未能将 Mac 剪贴板中的文字传入 HarmonyOS" = "無法將 Mac 剪貼簿中的文字傳入 HarmonyOS";

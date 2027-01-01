@@ -151,6 +151,8 @@ final class Session: ObservableObject {
     private(set) var guestCursors:[Int:NSCursor]=[:]
     private var sound:GuestSound?
     private var brightness:Brightness?
+    private var volume:Volume?
+    private(set) var clipboard:MacClipboard?
     private var sharedDisplay:SharedDisplay?
     private var activityToken:NSObjectProtocol?
     lazy var inputChannel:InputChannel = InputChannel { [weak self] command in
@@ -333,14 +335,35 @@ final class Session: ObservableObject {
         packages=path
         Packages.shared.connect(self)
     }
+    @MainActor private func volumeChanged(_ now:Volume.Setting) {
+        if volume==nil {
+            volume=Volume(send:{[weak self] in self?.send("volume \($0.level) \($0.muted ? 1 : 0)",byUser:false)},
+                          gain:{[weak self] in self?.sound?.loudness($0)})
+        }
+        volume?.changed(now)
+    }
+    private func connectClipboard(_ path:String,task:Process) {
+        guard path.hasPrefix("/tmp/macmony-"),path.hasSuffix("/clip"),!path.contains(".."),process===task else {return}
+        clipboard=MacClipboard(path:path)
+    }
+    /// Before something is pasted in HarmonyOS: gives it what was copied on the Mac.
+    func offerClipboard(_ done:@escaping ()->Void) {
+        guard let clipboard else {return done()}
+        clipboard.offer {[weak self] sent in
+            if !sent {self?.hint(L("未能将 Mac 剪贴板中的文字传入 HarmonyOS"))}
+            done()
+        }
+    }
     private func keepCursor(_ shape:Int,_ path:String) {
         guard path.hasPrefix("/tmp/macmony-"),path.hasSuffix(".svg"),!path.contains(".."),
               let image=NSImage(contentsOfFile:path) else {return}
         // Some of the files give another size, all are drawn on 40 by 40.
-        image.size=NSSize(width:40,height:40)
+        // The arrow is a little smaller than HarmonyOS's own, alone and with a badge.
+        let arrow=[0,14,15,20].contains(shape),side:CGFloat=arrow ? 38 : 40
+        image.size=NSSize(width:side,height:side)
         let tip:NSPoint
         switch shape {
-        case 0,14,15,20: tip = .zero
+        case _ where arrow: tip = .zero
         case 19: tip=NSPoint(x:5.5,y:0)
         default: tip=NSPoint(x:20,y:20)
         }
@@ -638,6 +661,8 @@ final class Session: ObservableObject {
                                 self.connectSound(String(line.dropFirst(7)),task:task)
                             } else if line.hasPrefix("@packages ") {
                                 self.connectPackages(String(line.dropFirst(10)),task:task)
+                            } else if line.hasPrefix("@clipboard ") {
+                                self.connectClipboard(String(line.dropFirst(11)),task:task)
                             } else if line.hasPrefix("@shape "), parts.count==3, let shape=Int(parts[1]) {
                                 self.keepCursor(shape,String(parts[2]))
                             } else if line.hasPrefix("@guest ") {
@@ -645,6 +670,10 @@ final class Session: ObservableObject {
                                 if phase=="pointer ready" {self.mouseAvailable=true}
                                 if phase=="state preparing" {self.status=L("正在挂载华为固件…")}
                                 if phase=="state starting" {self.status=L("正在启动 HarmonyOS…")}
+                                if phase.hasPrefix("volume ") {
+                                    let n=phase.split(separator:" ").dropFirst().compactMap {Int($0)}
+                                    if n.count==2 {self.volumeChanged(.init(level:n[0],muted:n[1] != 0))}
+                                }
                                 if phase.hasPrefix("light "), let level=Int(phase.dropFirst(6)) {self.brightness?.changed(level)}
                                 if phase.hasPrefix("asleep ") {self.brightness?.sleeping(phase=="asleep 1")}
                                 if phase=="state running" {
@@ -728,9 +757,12 @@ final class Session: ObservableObject {
                 self.displaying=false
                 self.screen=nil
                 self.packages=nil
+                self.clipboard=nil
                 Packages.shared.disconnect(self)
                 self.brightness?.close()
                 self.brightness=nil
+                self.volume?.close()
+                self.volume=nil
                 self.sound?.close()
                 self.sound=nil
                 self.show(nil,nil)

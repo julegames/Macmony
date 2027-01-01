@@ -46,7 +46,9 @@
 
 手机旁边有音量、电源、Home、后台、上一页和设置。Home 模拟从屏幕下方向上滑，后台会多停一下。首次设置期间部分手势可能被系统拦住。银色边框可以在左下角关掉。
 
-电脑里点击画面就能把键盘焦点交给虚拟机，右上角可以切换全屏。macOS 保留的快捷键不一定传得进去。声音从 Mac 播放。鸿蒙应用录音时会使用 Mac 的麦克风，第一次使用时 macOS 会请求权限。
+电脑里点击画面就能把键盘焦点交给虚拟机，右上角可以切换全屏。声音从 Mac 播放，鸿蒙和 Mac 的音量保持一致。鸿蒙应用录音时会使用 Mac 的麦克风，第一次使用时 macOS 会请求权限。
+
+电脑里可以直接用 Mac 的快捷键：Command+C、V、X、A、Z、S、F 等，Command 或 Option 加方向键移动光标。单按一下 Command 打开鸿蒙的启动器，Control+Command 加按键对应鸿蒙自己的系统快捷键。在 Mac 上复制的文字，按 Command+V 就能粘贴到鸿蒙里（最多 1 MB，只有文字）。Command+Q、Command+H 等仍由 Mac 处理。
 
 如果卡住了，可以到「设备文件」里找对应设备的 `harmony.log`，带上 Mac 芯片、系统版本和最后几行日志去 [Issues](https://github.com/Eason206/Macmony/issues) 找我。记得先遮掉个人信息。
 
@@ -92,7 +94,9 @@ Keep at least 19 GB free for the phone and 34 GB for the PC. The old "Recovery T
 
 Next to the phone screen are volume, power, Home, recent apps, back, and settings buttons. Home simulates a swipe up from the bottom of the screen, and recent apps pauses a little longer. Some gestures may be intercepted by the system during first-time setup. You can hide the silver bezel from the bottom-left corner.
 
-On the PC image, click the screen to give keyboard focus to the VM; use the top-right corner to toggle full screen. Some macOS shortcuts may not be passed through. Sound plays on the Mac. HarmonyOS apps that record use the microphone of the Mac, and macOS asks for permission the first time.
+On the PC image, click the screen to give keyboard focus to the VM; use the top-right corner to toggle full screen. Sound plays on the Mac, and its volume and HarmonyOS's stay the same. HarmonyOS apps that record use the microphone of the Mac, and macOS asks for permission the first time.
+
+Mac shortcuts work on the PC: Command+C, V, X, A, Z, S, F and so on, and Command or Option with the arrow keys to move the cursor. Tap Command alone for HarmonyOS's launcher, and hold Control+Command for its own system shortcuts. Text copied on the Mac can be pasted in HarmonyOS with Command+V (up to 1 MB, text only). Command+Q, Command+H and a few others still belong to the Mac.
 
 To install a HarmonyOS app, click "Install .hap…" below the screen or choose it in the File menu, and pick a `.hap`, `.hsp` or `.app` file. Unsigned packages are signed on your Mac with a key of its own. Signed ones keep their signature, and HarmonyOS decides whether it trusts it. The app has to support the device: `2in1` for the PC, `phone` for the phone.
 

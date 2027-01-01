@@ -136,3 +136,4 @@
 "已安装此应用的另一个签名版本，请先在 HarmonyOS 中卸载它。" = "This app is already installed with a different signature. Uninstall it in HarmonyOS first.";
 "HarmonyOS 不信任此应用的原有签名。" = "HarmonyOS does not trust this app's original signature.";
 "HarmonyOS 未能安装此应用。" = "HarmonyOS could not install this app.";
+"未能将 Mac 剪贴板中的文字传入 HarmonyOS" = "Could not send the text on the Mac's clipboard to HarmonyOS";

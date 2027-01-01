@@ -258,6 +258,8 @@ class HuaweiGuestTests(unittest.TestCase):
         self.assertEqual(list(gesture('point 32767 0',1440,960)),[('T 0 1439 0',0)])
         self.assertEqual(list(gesture('key 30 1',1440,960)),[('K 30 1',0)])
         self.assertEqual(list(gesture('light 128',1440,960)),[('L 128',0)])
+        self.assertEqual(list(gesture('volume 40 1',1440,960)),[('V 40 1',0)])
+        for bad in ('volume 101 0','volume -1 0','volume 5 2'):self.assertEqual(list(gesture(bad,1440,960)),[])
         for bad in ('light 0','light 256','light -3'):self.assertEqual(list(gesture(bad,1440,960)),[])
 
     def test_pointer_images(self):

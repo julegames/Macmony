@@ -136,3 +136,4 @@
 "已安装此应用的另一个签名版本，请先在 HarmonyOS 中卸载它。" = "Bu ilova boshqa imzo bilan o‘rnatilgan. Avval uni HarmonyOS’da o‘chiring.";
 "HarmonyOS 不信任此应用的原有签名。" = "HarmonyOS bu ilovaning asl imzosiga ishonmaydi.";
 "HarmonyOS 未能安装此应用。" = "HarmonyOS bu ilovani o‘rnata olmadi.";
+"未能将 Mac 剪贴板中的文字传入 HarmonyOS" = "Mac vaqtinchalik xotirasidagi matnni HarmonyOS’ga yuborib bo‘lmadi";

@@ -23,10 +23,22 @@ build/phone-layout-test: App/PhoneLayout.swift Tests/PhoneLayoutTests.swift
 	mkdir -p build
 	swiftc $^ -o $@
 
-.PHONY: bezel-test
+build/mac-keys-test: App/MacKeys.swift Tests/MacKeysTests.swift
+	mkdir -p build
+	swiftc $^ -o $@
+
+build/volume-test: App/Volume.swift Tests/VolumeTests.swift
+	mkdir -p build
+	swiftc $^ -o $@
+
+.PHONY: bezel-test keys-test volume-test
 bezel-test: build/phone-layout-test
 	./build/phone-layout-test
-test: bezel-test
+keys-test: build/mac-keys-test
+	./build/mac-keys-test
+volume-test: build/volume-test
+	./build/volume-test
+test: bezel-test keys-test volume-test
 endif
 
 test: .venv/ready build/hello build/dynamic

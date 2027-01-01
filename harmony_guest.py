@@ -300,8 +300,9 @@ def command(base, runtime, work, memory, cores, online=False, bundled=None, gpu=
         args.extend(['-device',f'shm-display,path={work}/frames'])
     args.extend(['-netdev','user,id=nic,restrict='+('off' if online else 'on'),'-device','virtio-net-pci,netdev=nic,romfile=',
                  '-device','virtio-rng-pci','-device','virtio-serial-pci'])
-    # hap only takes packages to install, see vm/guest/sideload.py.
-    for name in ('ctl','snd','inp','hap'):
+    # hap only takes packages to install, see vm/guest/sideload.py, and clip only text
+    # for the clipboard, see vm/guest/clip.py.
+    for name in ('ctl','snd','inp','hap','clip'):
         args.extend(['-chardev',f'socket,path={work}/{name},server=on,wait=off,id={name}','-device',
                      f'virtserialport,chardev={name},name=moe.n4tsu.droidmony.{name}'])
     return args
@@ -350,6 +351,10 @@ def gesture(line,width,height):
     if line.startswith('light '):
         level=int(line[6:])
         if 1<=level<=255:yield f'L {level}',0
+        return
+    if line.startswith('volume '):
+        _,level,muted=line.split()
+        if 0<=int(level)<=100 and muted in ('0','1'):yield f'V {int(level)} {muted}',0
         return
     if line.startswith('key '):
         _,code,state=line.split()
@@ -420,7 +425,7 @@ def session(base,runtime,assets,*,test_monitor=False):
                     if gpu and vm.poll() is not None and not stopping.is_set():
                         print('GPU 加速启动失败，改用软件渲染',flush=True)
                         gpu=None
-                        for name in ('ctl','snd','inp','hap','display.sock','frames','monitor'):(work/name).unlink(missing_ok=True)
+                        for name in ('ctl','snd','inp','hap','clip','display.sock','frames','monitor'):(work/name).unlink(missing_ok=True)
                         vm=start()
                     if vm.poll() is not None or stopping.is_set():break
                     if all((work/n).exists() for n in needed):break
@@ -436,6 +441,7 @@ def session(base,runtime,assets,*,test_monitor=False):
                     print('@input '+str(work/'inp'),flush=True)
                     print('@sound '+str(work/'snd'),flush=True)
                     print('@packages '+str(work/'hap'),flush=True)
+                    print('@clipboard '+str(work/'clip'),flush=True)
                     send_lock=threading.Lock()
                     def send(data):
                         raw=(data+'\n').encode()
@@ -484,7 +490,7 @@ def session(base,runtime,assets,*,test_monitor=False):
                                     if path:print(f'@shape {number} {path}',flush=True)
                                     continue
                                 line=raw[:512].decode(errors='replace').strip()
-                                if line.startswith(('pointer ready','cursor ','state ','error ','apps ','again ','frames ','asleep ','light ','reveal','hello ')):
+                                if line.startswith(('pointer ready','cursor ','state ','error ','apps ','again ','frames ','asleep ','light ','volume ','reveal','hello ')):
                                     print('@guest '+line,flush=True)
                                 if line=='state running':
                                     started.set()

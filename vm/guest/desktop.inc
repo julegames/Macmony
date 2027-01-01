@@ -5,6 +5,7 @@
 #include "front.inc"
 #include "composer.inc"
 #include "light.inc"
+#include "volume.inc"
 
 static int macmony_pc_w = 720, macmony_pc_h = 1560, macmony_pc_dpi = 160;
 
@@ -123,6 +124,20 @@ static void macmony_sound() {
     else if(!write_file(gen(path),plain,0644))say("%s: %s",path.c_str(),strerror(errno));
 }
 
+// The Mac turns the sound down, see App/Volume.swift: media plays at full level here.
+static std::string macmony_full_level(std::string s) {
+    const size_t a=s.find("<volume_type type=\"MUSIC\"");
+    if(a==s.npos)return s;
+    static const std::string key="decibel=\"";
+    for(size_t i=a;(i=s.find(key,i))!=s.npos && i<s.find("</volume_type>",a);) {
+        i+=key.size();
+        const size_t e=s.find('"',i);
+        if(e==s.npos)break;
+        s.replace(i,e-i,"-0");
+    }
+    return s;
+}
+
 static void macmony_pc_drivers() {
     using std::string;
     macmony_wallpapers();
@@ -130,6 +145,8 @@ static void macmony_pc_drivers() {
     macmony_graphics();
     macmony_sound();
     write_file(gen("system/bin/macmony_light"),string((const char*)macmony_light,macmony_light_len),0755);
+    write_file(gen("system/bin/macmony_volume"),string((const char*)macmony_volume,macmony_volume_len),0755);
+    amend("sys_prod/etc/audio/audio_volume_config.xml",macmony_full_level);
     // Replace the HDI display composer VDI so multi-layer/translucent frames
     // composite on the host GPU via Venus (instead of guest CPU blending) and
     // vertical dirty regions reach screen.cc.

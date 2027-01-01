@@ -142,6 +142,18 @@ QEMU 的 VNC 每 30 毫秒才刷新一次，并且每发送一小段就移动整
 - vm/stage.c 在完整系统实验中装入匹配的 virtio 模块，挂载只读系统分区与单独的数据盘并执行原版 init。完整系统仍需要服务、设备驱动、图形合成和输入适配。
 - prepare.py 和 volume.sh 为早期 CLI 提取实验保留。图形版的虚拟机直接使用分区，不需要创建 APFS 稀疏卷。
 
+### 音量
+
+鸿蒙的媒体音量和 Mac 的音量双向同步，启动时以 Mac 为准。客体内的 `macmony_volume`（`volume.c`）一直运行，每 200 ms 读取一次音量和静音状态，变化时由 `volume.py` 发出 `@guest volume 0-100 0/1`；反方向由 App 发送 `volume N M`。鸿蒙只允许外部程序按 15 级设置（`SetVolume`），直接设置百分比的 `SetVolumeDegree` 会被拒绝，所以同一级之内的差别不算变化。静音时鸿蒙报告 0，此时保留 Mac 原来的音量。
+
+为避免声音被降低两次，`desktop.inc` 的 `macmony_full_level()` 把 `sys_prod/etc/audio/audio_volume_config.xml` 中 MUSIC 的曲线改为 0 dB，只由 Mac 调节。`system` 里的同名文件和 `chip_prod` 里的 `volume_point.xml` 在这台电脑上不起作用。没有音量调节的输出（例如部分 HDMI 显示器）由 Macmony 自己调节播放音量。逻辑在 `App/Volume.swift`，测试为 `make volume-test`。
+
+### 快捷键和剪贴板
+
+`App/MacKeys.swift` 把 Mac 的快捷键换成鸿蒙的，不依赖界面，测试为 `make keys-test`。重做发送 Ctrl+Y，因为鸿蒙的文本编辑器把 Ctrl+Shift+Z 当作撤销。Command+Delete 只删除一个词：先选中整行再删除的做法在文件管理器里可能删掉文件。
+
+Mac 的剪贴板只在按下粘贴键时读取，而且只有内容比鸿蒙里的更新时才发送。文字经 `moe.n4tsu.droidmony.clip` 串口传入，不写入磁盘，由 `macmony_clip`（`clip.c`）放进鸿蒙的剪贴板，成功后才送出粘贴键。从鸿蒙复制到 Mac 还不支持。
+
 ### 安装应用包
 
 "安装 .hap…" 启动 `worker package`（`sideload.py`）。`hapsign.py` 在 Mac 上为未签名的包签名，格式移植自 Droidmony 的 `Signer.kt`（AGPL-3.0），密钥和签名运算使用 macOS 自带的 `/usr/bin/openssl`。密钥首次使用时生成，保存在数据目录的 `sign/`，根证书的私钥用完即弃。已签名的包保留原签名。
