@@ -13,7 +13,7 @@ cp "$(dirname "$0")/desktop.inc" "$out/desktop.inc"
 git -C "$checkout" archive "$revision" ios/guest protocol drivers/display/composer.cc drivers/link.h drivers/ohos.h LICENSE | tar -xf - -C "$work"
 cp "$out/desktop.inc" "$work/ios/guest/desktop.inc"
 cp "$(dirname "$0")/pointer.py" "$work/pointer.py"
-cp "$(dirname "$0")/screen.py" "$(dirname "$0")/sound.py" "$(dirname "$0")/front.c" \
+cp "$(dirname "$0")/screen.py" "$(dirname "$0")/sound.py" "$(dirname "$0")/sideload.py" "$(dirname "$0")/front.c" \
     "$(dirname "$0")/light.py" "$(dirname "$0")/light.c" "$work/"
 cd "$work"
 # Keep upstream's oobe_page.json, which removes Huawei's activation-lock and
@@ -108,6 +108,7 @@ python3 pointer.py
 python3 screen.py
 python3 sound.py
 python3 light.py
+python3 sideload.py
 gccdir=$(find "$root/usr/lib/gcc/aarch64-alpine-linux-musl" -mindepth 1 -maxdepth 1 -type d | head -1)
 # The Vulkan and display composer drivers run inside HarmonyOS's programs, with
 # their C library. Only library SONAMEs and imported symbol names are needed.

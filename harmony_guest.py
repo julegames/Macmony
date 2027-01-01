@@ -24,6 +24,7 @@ import time
 import zipfile
 import zlib
 
+import hapsign
 from linuxvm import DISKS, cpio
 
 VERSION = '0.1.1'
@@ -66,7 +67,7 @@ def install(archive,dest):
         stage.rename(dest)
 
 
-def initrd(assets,device):
+def initrd(assets,device,trust=None):
     # A combined update may retain the existing phone guest while upgrading
     # the PC mount driver. Standard source builds use a shared guest.
     pc=assets/'guest-pc'
@@ -78,7 +79,18 @@ def initrd(assets,device):
     tuned_msh=files/'msh'
     if tuned_msh.is_file():
         records.append(('msh',0o100755,tuned_msh.read_bytes()))
+    if trust:
+        records.append(('sideload',0o100644,trust))
     return gzip.compress(cpio(records),mtime=0)
+
+
+def own_trust(base):
+    """This Mac's entry for the trusted publishers, or None without a key."""
+    try:
+        return hapsign.trust(hapsign.keys(Path(base).parent.parent/'sign'))
+    except (OSError,ValueError) as exc:
+        print('Packages cannot be signed:',exc,flush=True)
+        return None
 
 
 def make_disk(template,path):
@@ -288,7 +300,8 @@ def command(base, runtime, work, memory, cores, online=False, bundled=None, gpu=
         args.extend(['-device',f'shm-display,path={work}/frames'])
     args.extend(['-netdev','user,id=nic,restrict='+('off' if online else 'on'),'-device','virtio-net-pci,netdev=nic,romfile=',
                  '-device','virtio-rng-pci','-device','virtio-serial-pci'])
-    for name in ('ctl','snd','inp'):
+    # hap only takes packages to install, see vm/guest/sideload.py.
+    for name in ('ctl','snd','inp','hap'):
         args.extend(['-chardev',f'socket,path={work}/{name},server=on,wait=off,id={name}','-device',
                      f'virtserialport,chardev={name},name=moe.n4tsu.droidmony.{name}'])
     return args
@@ -381,7 +394,7 @@ def session(base,runtime,assets,*,test_monitor=False):
             raise RuntimeError('该设备已有虚拟机正在运行') from exc
         make_disk(runtime/'data.sparse',base/'compat-data.img')
         work=Path(tmp)
-        (work/'initrd').write_bytes(initrd(assets,base.name))
+        (work/'initrd').write_bytes(initrd(assets,base.name,own_trust(base)))
         gpu=find_gpu(bundled)
         guest_dir=Path(assets)/'guest-pc' if base.name=='pc' and (Path(assets)/'guest-pc').is_dir() else Path(assets)/'guest'
         tuned_kernel=guest_dir/'kernel'
@@ -407,7 +420,7 @@ def session(base,runtime,assets,*,test_monitor=False):
                     if gpu and vm.poll() is not None and not stopping.is_set():
                         print('GPU 加速启动失败，改用软件渲染',flush=True)
                         gpu=None
-                        for name in ('ctl','snd','inp','display.sock','frames','monitor'):(work/name).unlink(missing_ok=True)
+                        for name in ('ctl','snd','inp','hap','display.sock','frames','monitor'):(work/name).unlink(missing_ok=True)
                         vm=start()
                     if vm.poll() is not None or stopping.is_set():break
                     if all((work/n).exists() for n in needed):break
@@ -422,6 +435,7 @@ def session(base,runtime,assets,*,test_monitor=False):
                     else:print('@screen '+str(work/'display.sock'),flush=True)
                     print('@input '+str(work/'inp'),flush=True)
                     print('@sound '+str(work/'snd'),flush=True)
+                    print('@packages '+str(work/'hap'),flush=True)
                     send_lock=threading.Lock()
                     def send(data):
                         raw=(data+'\n').encode()

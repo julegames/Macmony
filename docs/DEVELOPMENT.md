@@ -142,6 +142,14 @@ QEMU 的 VNC 每 30 毫秒才刷新一次，并且每发送一小段就移动整
 - vm/stage.c 在完整系统实验中装入匹配的 virtio 模块，挂载只读系统分区与单独的数据盘并执行原版 init。完整系统仍需要服务、设备驱动、图形合成和输入适配。
 - prepare.py 和 volume.sh 为早期 CLI 提取实验保留。图形版的虚拟机直接使用分区，不需要创建 APFS 稀疏卷。
 
+### 安装应用包
+
+"安装 .hap…" 启动 `worker package`（`sideload.py`）。`hapsign.py` 在 Mac 上为未签名的包签名，格式移植自 Droidmony 的 `Signer.kt`（AGPL-3.0），密钥和签名运算使用 macOS 自带的 `/usr/bin/openssl`。密钥首次使用时生成，保存在数据目录的 `sign/`，根证书的私钥用完即弃。已签名的包保留原签名。
+
+每次开机，证书随 initrd 中的 `/sideload` 传入，`vm/guest/sideload.py` 把它追加到 `trusted_root_ca.json` 和 `trusted_apps_sources.json` 的覆盖层，原有条目和 HarmonyOS 的签名检查均不变。应用包经专用的 `moe.n4tsu.droidmony.hap` 串口传入，该通道只接受编号的包并执行固定的 `bm install`，不能读取文件或执行其他命令。
+
+可用 DevEco Studio 的 `hap-sign-tool.jar verify-app` 检查签名结果。
+
 ### 参考及来源
 
 参考 [HarmonyMac 的架构说明](https://github.com/0x535a/HarmonyMac) 和 [Droidmony 的设计文档](https://github.com/NarYuki/Droidmony/blob/main/docs/how-it-works.md)。正常启动使用 [iDroidmony 客体](https://github.com/ZONGRUICHD-Rd/iDroidmony/tree/v0.1.1/ios/guest)。Macmony 自行实现 macOS 的虚拟机管理、画面接收和输入处理。QEMU 接口参考 [fw_cfg 规范](https://www.qemu.org/docs/master/specs/fw_cfg.html) 和 [RAMFB 实现](https://github.com/qemu/qemu/blob/master/hw/display/ramfb.c)。

@@ -180,6 +180,7 @@ struct PhoneDisplay: View {
                 Spacer()
                 Text(session.feedback.isEmpty ? session.status:session.feedback).font(.callout).foregroundStyle(.secondary).lineLimit(2)
                 Spacer()
+                PackageButton(session:session)
                 Button("停止"){session.stop()}
             }
         }.padding(18)
@@ -219,6 +220,7 @@ struct ComputerDisplay: View {
                     NetworkStatus(session:session,settings:$settings)
                     Text(session.status).font(.callout).lineLimit(2)
                     Spacer()
+                    PackageButton(session:session)
                     Button("电源"){ session.send("power") }
                     Button("设置"){settings=true}
                     Button("停止"){session.stop()}

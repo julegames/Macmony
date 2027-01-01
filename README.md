@@ -94,6 +94,8 @@ Next to the phone screen are volume, power, Home, recent apps, back, and setting
 
 On the PC image, click the screen to give keyboard focus to the VM; use the top-right corner to toggle full screen. Some macOS shortcuts may not be passed through. Sound plays on the Mac. HarmonyOS apps that record use the microphone of the Mac, and macOS asks for permission the first time.
 
+To install a HarmonyOS app, click "Install .hap…" below the screen or choose it in the File menu, and pick a `.hap`, `.hsp` or `.app` file. Unsigned packages are signed on your Mac with a key of its own. Signed ones keep their signature, and HarmonyOS decides whether it trusts it. The app has to support the device: `2in1` for the PC, `phone` for the phone.
+
 If the VM gets stuck, open "Device Files" (设备文件) and find that device's `harmony.log`. Report it on [Issues](https://github.com/Eason206/Macmony/issues) with your Mac chip, macOS version, and the last few log lines. Please redact your personal information first.
 
 ### Thanks

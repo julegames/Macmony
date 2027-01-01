@@ -122,3 +122,17 @@
 "返回设备" = "Cihaza Dön";
 "输入单条命令，每次执行会新建进程" = "Tek bir komut girin; her çalıştırma yeni bir süreç başlatır";
 "手机边框" = "Telefon Çerçevesi";
+"安装 .hap…" = ".hap yükle…";
+"安装 .hap" = ".hap yükle";
+"选择 .hap、.hsp 或 .app 文件" = ".hap, .hsp veya .app dosyalarını seçin";
+"正在签名…" = "İmzalanıyor…";
+"正在传送到 HarmonyOS…" = "HarmonyOS’a gönderiliyor…";
+"HarmonyOS 正在安装…" = "HarmonyOS yüklüyor…";
+"这不是 HarmonyOS 应用包，或文件已损坏。" = "Bu bir HarmonyOS uygulama paketi değil veya dosya hasarlı.";
+"此应用不支持这台设备，仅支持：%@" = "Bu uygulama bu aygıtı desteklemiyor. Desteklenenler: %@";
+"请一次只安装一个应用的文件。" = "Tek seferde yalnızca bir uygulamanın dosyalarını yükleyin.";
+"HarmonyOS 尚未启动完成，请稍后再试。" = "HarmonyOS henüz açılmadı. Birazdan yeniden deneyin.";
+"HarmonyOS 没有响应，请重试。" = "HarmonyOS yanıt vermedi. Yeniden deneyin.";
+"已安装此应用的另一个签名版本，请先在 HarmonyOS 中卸载它。" = "Bu uygulama farklı bir imzayla zaten yüklü. Önce HarmonyOS’ta kaldırın.";
+"HarmonyOS 不信任此应用的原有签名。" = "HarmonyOS bu uygulamanın özgün imzasına güvenmiyor.";
+"HarmonyOS 未能安装此应用。" = "HarmonyOS bu uygulamayı yükleyemedi.";

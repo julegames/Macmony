@@ -122,3 +122,17 @@
 "返回设备" = "Qurilmaga qaytish";
 "输入单条命令，每次执行会新建进程" = "Bitta buyruq kiriting; har bir bajarish yangi jarayon boshlaydi";
 "手机边框" = "Telefon ramkasi";
+"安装 .hap…" = ".hap o‘rnatish…";
+"安装 .hap" = ".hap o‘rnatish";
+"选择 .hap、.hsp 或 .app 文件" = ".hap, .hsp yoki .app fayllarini tanlang";
+"正在签名…" = "Imzolanmoqda…";
+"正在传送到 HarmonyOS…" = "HarmonyOS’ga yuborilmoqda…";
+"HarmonyOS 正在安装…" = "HarmonyOS o‘rnatmoqda…";
+"这不是 HarmonyOS 应用包，或文件已损坏。" = "Bu HarmonyOS ilova paketi emas yoki fayl shikastlangan.";
+"此应用不支持这台设备，仅支持：%@" = "Ilova bu qurilmani qo‘llab-quvvatlamaydi. Qo‘llab-quvvatlanadi: %@";
+"请一次只安装一个应用的文件。" = "Bir vaqtda faqat bitta ilova fayllarini o‘rnating.";
+"HarmonyOS 尚未启动完成，请稍后再试。" = "HarmonyOS hali to‘liq ishga tushmadi. Birozdan keyin qayta urining.";
+"HarmonyOS 没有响应，请重试。" = "HarmonyOS javob bermadi. Qayta urining.";
+"已安装此应用的另一个签名版本，请先在 HarmonyOS 中卸载它。" = "Bu ilova boshqa imzo bilan o‘rnatilgan. Avval uni HarmonyOS’da o‘chiring.";
+"HarmonyOS 不信任此应用的原有签名。" = "HarmonyOS bu ilovaning asl imzosiga ishonmaydi.";
+"HarmonyOS 未能安装此应用。" = "HarmonyOS bu ilovani o‘rnata olmadi.";

@@ -32,6 +32,9 @@ def main():
         import harmony_guest
         runtime=harmony_guest.ensure_runtime(Path.cwd())
         return harmony_guest.session(base,runtime,assets)
+    if action == 'package':
+        import sideload
+        return sideload.main(device,args[0],args[1:])
     if action == 'probe':
         assets = Path(args[0]).resolve()
         paths = ':'.join('/'+str(p.relative_to(root)) for p in (root/'lib64').rglob('*') if p.is_dir())

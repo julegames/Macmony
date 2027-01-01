@@ -102,6 +102,7 @@ func L(_ key:String,_ args:CVarArg...)->String {
         Window("Macmony", id:"main") {
             Launcher().frame(minWidth:840,minHeight:620)
         }.defaultSize(width:1000,height:724).windowToolbarStyle(.unified)
+        .commands {PackageCommands()}
     }
 }
 let home = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("Macmony")
@@ -156,6 +157,8 @@ final class Session: ObservableObject {
         self?.send(command)
     }
     @Published var desktopReady=false
+    // Where the virtual machine takes packages to install.
+    @Published private(set) var packages:String?
     @Published var lite=true
     @Published var network=false
     @Published var gpu=true
@@ -324,6 +327,11 @@ final class Session: ObservableObject {
         guard path.hasPrefix("/tmp/macmony-"),path.hasSuffix("/inp"),!path.contains(".."),
               pipeState.withLock({ $0.activeTask === task }) else {return}
         inputChannel.connect(socketPath:path)
+    }
+    private func connectPackages(_ path:String,task:Process) {
+        guard path.hasPrefix("/tmp/macmony-"),path.hasSuffix("/hap"),!path.contains(".."),process===task else {return}
+        packages=path
+        Packages.shared.connect(self)
     }
     private func keepCursor(_ shape:Int,_ path:String) {
         guard path.hasPrefix("/tmp/macmony-"),path.hasSuffix(".svg"),!path.contains(".."),
@@ -628,6 +636,8 @@ final class Session: ObservableObject {
                                 self.connectDisplay(String(line.dropFirst(8)),task:task)
                             } else if line.hasPrefix("@sound ") {
                                 self.connectSound(String(line.dropFirst(7)),task:task)
+                            } else if line.hasPrefix("@packages ") {
+                                self.connectPackages(String(line.dropFirst(10)),task:task)
                             } else if line.hasPrefix("@shape "), parts.count==3, let shape=Int(parts[1]) {
                                 self.keepCursor(shape,String(parts[2]))
                             } else if line.hasPrefix("@guest ") {
@@ -717,6 +727,8 @@ final class Session: ObservableObject {
                 self.guestKeys=false
                 self.displaying=false
                 self.screen=nil
+                self.packages=nil
+                Packages.shared.disconnect(self)
                 self.brightness?.close()
                 self.brightness=nil
                 self.sound?.close()

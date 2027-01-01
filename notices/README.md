@@ -2,7 +2,7 @@
 
 这里列出 Macmony 源码版 使用的主要组件。各项许可只适用于对应的代码和资源。
 
-- [Droidmony](https://github.com/NarYuki/Droidmony/tree/8cfea2bbe1c7e734a45596714e7a24f1494798f9) 的运行时使用 [AGPL-3.0](Droidmony-AGPL-3.0.txt)。Macmony 的 build-reference.sh 为 Unicorn 环境修改了 main.cc 的系统调用处理方式，改由模拟器截获调用。应用内 Contents/Resources/Source 提供原版运行时、修改后的 main-unicorn.cc、构建脚本及许可。固件机型和华为下载地址参考同一版本的 Firmware.kt。
+- [Droidmony](https://github.com/NarYuki/Droidmony/tree/8cfea2bbe1c7e734a45596714e7a24f1494798f9) 的运行时使用 [AGPL-3.0](Droidmony-AGPL-3.0.txt)。Macmony 的 build-reference.sh 为 Unicorn 环境修改了 main.cc 的系统调用处理方式，改由模拟器截获调用。应用内 Contents/Resources/Source 提供原版运行时、修改后的 main-unicorn.cc、构建脚本及许可。固件机型和华为下载地址参考同一版本的 Firmware.kt。`hapsign.py` 移植自同一版本的 Signer.kt，同样适用 AGPL-3.0，源码随应用放在 Contents/Resources/Source。
 - [iDroidmony v0.1.1](https://github.com/ZONGRUICHD-Rd/iDroidmony/tree/a6cef246bb6b3aa2d47d4608f46430f91b525c4a) 提供 Linux 客体组件。`vm/guest/build-host.sh` 构建经过调整的客体启动程序，读取指定显示密度，调整应用无响应检查间隔，移除单个应用的超时例外，适配电脑版图形驱动和设备编号，保留华为的首次设置页面和原始 AppKit 库，并按上游写入 `sys_prod/etc/oobe/oobe_page.json` 以删除激活锁及恢复密钥相关页面（与 Droidmony 相同的四个页面键）。应用的 `Contents/Resources/guest` 中包含对应的 AGPL-3.0 许可、修改后的客体源码和构建脚本。运行时从[上游发布包](https://github.com/ZONGRUICHD-Rd/iDroidmony/releases/tag/v0.1.1)单独读取内核、驱动镜像和数据盘模板。各部分的来源和许可见上游项目。
 - [Unicorn 2.1.4](https://github.com/unicorn-engine/unicorn/tree/2.1.4) 为恢复命令提供 ARM64 指令模拟。[COPYING](Unicorn-COPYING) · [COPYING.LGPL2](Unicorn-COPYING.LGPL2) · [COPYING_GLIB](Unicorn-COPYING_GLIB)。发布页提供同版本上游源码包，运行应用不需要另行下载它。
 - [pyelftools 0.32](https://github.com/eliben/pyelftools/tree/v0.32) 用于解析 ELF，见[许可](pyelftools.txt)。[PyInstaller 6.16.0](https://github.com/pyinstaller/pyinstaller/tree/v6.16.0) 用于打包，见[许可及引导程序例外](PyInstaller.txt)。Python 许可随应用放在 Contents/Resources/Notices。

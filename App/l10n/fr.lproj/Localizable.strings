@@ -122,3 +122,17 @@
 "返回设备" = "Retour à l’appareil";
 "输入单条命令，每次执行会新建进程" = "Saisissez une commande ; chaque exécution lance un nouveau processus";
 "手机边框" = "Cadre du téléphone";
+"安装 .hap…" = "Installer un .hap…";
+"安装 .hap" = "Installer un .hap";
+"选择 .hap、.hsp 或 .app 文件" = "Choisissez des fichiers .hap, .hsp ou .app";
+"正在签名…" = "Signature…";
+"正在传送到 HarmonyOS…" = "Envoi vers HarmonyOS…";
+"HarmonyOS 正在安装…" = "HarmonyOS installe l’app…";
+"这不是 HarmonyOS 应用包，或文件已损坏。" = "Ce n’est pas une app HarmonyOS, ou le fichier est endommagé.";
+"此应用不支持这台设备，仅支持：%@" = "Cette app ne prend pas en charge cet appareil. Appareils pris en charge : %@";
+"请一次只安装一个应用的文件。" = "Installez les fichiers d’une seule app à la fois.";
+"HarmonyOS 尚未启动完成，请稍后再试。" = "HarmonyOS n’a pas fini de démarrer. Réessayez dans un instant.";
+"HarmonyOS 没有响应，请重试。" = "HarmonyOS ne répond pas. Réessayez.";
+"已安装此应用的另一个签名版本，请先在 HarmonyOS 中卸载它。" = "Cette app est déjà installée avec une autre signature. Désinstallez-la d’abord dans HarmonyOS.";
+"HarmonyOS 不信任此应用的原有签名。" = "HarmonyOS ne fait pas confiance à la signature d’origine de cette app.";
+"HarmonyOS 未能安装此应用。" = "HarmonyOS n’a pas pu installer cette app.";
