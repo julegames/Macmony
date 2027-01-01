@@ -51,6 +51,18 @@ open build/Macmony.app
 
 `metal_reads.cpp` 依赖 MoltenVK 1.4.2 的内部结构偏移。使用其他版本时，`build.sh` 会给出警告并使用未修改的库，图标会再次空白。升级 MoltenVK 时必须重新核对这些偏移。
 
+### 浏览器缓慢、花屏的原因
+
+浏览器的图形进程会反复崩溃重启，有两个原因。一是它的着色器把纹理命名为 `sampler`，SPIRV-Cross 保留了这个名字，与 Metal 的类型重名，编译失败后整个设备丢失。`metal_reads.cpp` 在转换前给这类名字换成大写开头。二是 iDroidmony 的 Vulkan 驱动交出画面时，信号量总是取自进程打开的第一个设备，而浏览器会打开两个。`vm/guest/front.c` 是放在它前面的一层驱动（`vulkan.mac.so`），为每个设备准备各自的信号量，其余调用原样转发。它编译后嵌入客体启动程序，由 `desktop.inc` 写入并登记到 ICD 列表。
+
+### 声音和麦克风
+
+声音走单独的 virtio 串口 `moe.n4tsu.droidmony.snd`，worker 以 `@sound 路径` 告诉应用。每段数据以五个 32 位小端整数开头：`MPCM`、流编号、采样率、`声道数 | 格式<<8`、字节数，之后是采样。格式 1 至 4 为 s16、f32、s24、s32。
+
+鸿蒙应用开始录音时，客体发送 `MMIC`（不带采样），采样率为 0 表示结束。应用只在这段时间打开 Mac 的麦克风，并以 `MPCM` 送回。客体部分见 `vm/guest/sound.py`，Mac 部分见 `App/Sound.swift`。没有麦克风权限时，鸿蒙录到的是静音。
+
+电脑固件在 `chip_prod/etc/audio` 里另有一份声音策略，优先于上游修改的 `vendor` 那份。其中的 fast 通道需要华为的声音芯片，应用打开它会失败，所以 `desktop.inc` 对这一份做同样的修改。
+
 ### 原生分辨率、鼠标和滚动
 
 「原生」清晰度让客体使用 Mac 屏幕的实际像素，密度为每点 160 dpi，所以画面不拉伸，控件大小与 Mac 一致。它只在 GPU 加速时生效，软件渲染改用「均衡」。
@@ -65,7 +77,7 @@ open build/Macmony.app
 
 华为的 `pc.mouse.predictInsertion` 插件会在鼠标的两次报告之间插入预测位移，使指针移动的距离无法预测。`desktop.inc` 关闭它之后，每一步固定移动 dpi/264.16 像素，指针因此始终与 Mac 的重合。
 
-鼠标指针由 Mac 绘制，所以没有虚拟机画面的延迟。`pointer.py` 把 HarmonyOS 的指针图片换成空白图片，并在鼠标移动时查询需要的形状，以 `cursor N` 告诉应用。N 是 HarmonyOS 的 `POINTER_STYLE`，-1 表示隐藏。Mac 没有的形状仍由 HarmonyOS 绘制。HarmonyOS 启动时就会读取第一张图片，所以必须在它解压后立即替换。
+鼠标指针由 Mac 绘制，所以没有虚拟机画面的延迟。`pointer.py` 每次开机取出固件里的指针图片，以 `shape N 图片` 发给应用，再在客体里换成空白图片，并在鼠标移动时查询需要的形状，以 `cursor N` 告诉应用。应用用收到的图片作为 Mac 的指针，仓库和应用里都不含这些图片。N 是 HarmonyOS 的 `POINTER_STYLE`，-1 表示隐藏。没有收到的形状使用 Mac 自带的，再没有就由 HarmonyOS 绘制。HarmonyOS 启动时就会读取第一张图片，所以必须在它解压后立即替换。
 
 ### 画面撕裂的原因
 

@@ -76,10 +76,11 @@ struct DesktopPanel: NSViewRepresentable {
         // Where HarmonyOS has its pointer, in its own pixels. Unknown until placed.
         private var pointer:CGPoint?
         private var scrolled=CGPoint.zero
-        // The Mac's own pointer is ahead of any picture. It takes the shape that
-        // HarmonyOS wants. The few shapes the Mac lacks are drawn by HarmonyOS.
+        // The Mac draws the pointer, which is ahead of any picture. It looks as in
+        // HarmonyOS, which draws only the few shapes that it didn't send.
         private var cursor:NSCursor {
             guard guestMouse else {return .arrow}
+            if let shape=session?.guestCursor,let own=session?.guestCursors[shape] {return own}
             switch session?.guestCursor {
             case 0: return .arrow
             case 1,2,5,22: return .resizeLeftRight

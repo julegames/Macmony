@@ -258,6 +258,20 @@ class HuaweiGuestTests(unittest.TestCase):
         self.assertEqual(list(gesture('point 32767 0',1440,960)),[('T 0 1439 0',0)])
         self.assertEqual(list(gesture('key 30 1',1440,960)),[('K 30 1',0)])
 
+    def test_pointer_images(self):
+        import base64,tempfile
+        from pathlib import Path
+        from harmony_guest import keep_shape
+        image=b'<svg viewBox="0 0 40 40"></svg>'
+        text=base64.b64encode(image)
+        with tempfile.TemporaryDirectory() as tmp:
+            work=Path(tmp)
+            number,path=keep_shape(b'shape 19 '+text+b'\n',work)
+            self.assertEqual((number,path.read_bytes()),(19,image))
+            for bad in (b'shape 64 '+text,b'shape ../x '+text,b'shape 1 ?',b'shape 1',b'shape 1 '+base64.b64encode(b'text')):
+                self.assertEqual(keep_shape(bad,work),(None,None))
+            self.assertEqual([p.name for p in work.iterdir()],['pointer-19.svg'])
+
     def test_only_writable_disk_is_guest_data(self):
         import tempfile
         from pathlib import Path

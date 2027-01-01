@@ -4,7 +4,7 @@ out=$(mktemp -d build/package.XXXXXX)
 app="$out/Macmony.app"
 res="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$res" build/art
-swiftc -O -target arm64-apple-macos13.0 App/Macmony.swift App/Keys.swift App/PhoneLayout.swift App/PhoneDisplay.swift App/Screen.swift App/FullScreen.swift App/Controls.swift -o "$app/Contents/MacOS/Macmony"
+swiftc -O -target arm64-apple-macos13.0 App/Macmony.swift App/Keys.swift App/PhoneLayout.swift App/PhoneDisplay.swift App/Screen.swift App/FullScreen.swift App/Sound.swift App/Controls.swift -o "$app/Contents/MacOS/Macmony"
 if xcrun actool App/Macmony.icon --compile build/art --platform macosx --minimum-deployment-target 13.0 --app-icon Macmony --output-partial-info-plist build/art.plist --target-device mac --output-format human-readable-text && test -f build/art/Assets.car; then
     cp build/art/Assets.car build/art/Macmony.icns "$res/"
 else
@@ -20,7 +20,7 @@ export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
 python3 vm/guest/deps.py
 mkdir -p "$res/guest"
 cp build/guest/host build/guest/source-revision build/guest/guest-source.tar.gz build/guest/guest-license "$res/guest/"
-cp vm/guest/pointer.py vm/guest/screen.py vm/guest/build-host.sh vm/guest/deps.py vm/guest/desktop.inc "$res/guest/"
+cp vm/guest/pointer.py vm/guest/screen.py vm/guest/sound.py vm/guest/front.c vm/guest/build-host.sh vm/guest/deps.py vm/guest/desktop.inc "$res/guest/"
 cp build/stage build/dispatch build/libmacmony.so build/scanout.bin build/ref/unicorn/msh "$res/"
 
 ditto build/bin/worker "$res/worker"

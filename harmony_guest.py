@@ -1,9 +1,11 @@
 """Macmony host for an external iDroidmony Linux guest.
 
 Use QEMU/HVF on Apple Silicon. The original Huawei partitions stay read-only.
-Only keyboard, touch, time, frame counters and power signals cross the local
-control channel. No host file sharing, forwarded ports or console commands.
+Only keyboard, touch, time, frame counters, pointer images and power signals cross
+the local control channel, and sound has a channel of its own. No host file
+sharing, forwarded ports or console commands.
 """
+import base64
 import fcntl
 import gzip
 import hashlib
@@ -245,10 +247,23 @@ def command(base, runtime, work, memory, cores, online=False, bundled=None, gpu=
         args.extend(['-device',f'shm-display,path={work}/frames'])
     args.extend(['-netdev','user,id=nic,restrict='+('off' if online else 'on'),'-device','virtio-net-pci,netdev=nic,romfile=',
                  '-device','virtio-rng-pci','-device','virtio-serial-pci'])
-    for name,backend in [('ctl',f'socket,path={work}/ctl,server=on,wait=off'),('snd','null')]:
+    for name,backend in [('ctl',f'socket,path={work}/ctl,server=on,wait=off'),('snd',f'socket,path={work}/snd,server=on,wait=off')]:
         args.extend(['-chardev',f'{backend},id={name}','-device',
                      f'virtserialport,chardev={name},name=moe.n4tsu.droidmony.{name}'])
     return args
+
+
+def keep_shape(raw,work):
+    """Store a pointer image that HarmonyOS sent, for the app to draw."""
+    try:
+        _,number,data=raw.split()
+        number=int(number)
+        image=base64.b64decode(data,validate=True)
+    except ValueError:return None,None
+    if not 0<=number<64 or len(image)>1<<18 or b'<svg' not in image:return None,None
+    path=work/f'pointer-{number}.svg'
+    path.write_bytes(image)
+    return number,path
 
 
 def gesture(line,width,height):
@@ -338,7 +353,7 @@ def session(base,runtime,assets,*,test_monitor=False):
                     if gpu and vm.poll() is not None and not stopping.is_set():
                         print('GPU 加速启动失败，改用软件渲染',flush=True)
                         gpu=None
-                        for name in ('ctl','display.sock','frames','monitor'):(work/name).unlink(missing_ok=True)
+                        for name in ('ctl','snd','display.sock','frames','monitor'):(work/name).unlink(missing_ok=True)
                         vm=start()
                     if vm.poll() is not None or stopping.is_set():break
                     if all((work/n).exists() for n in ('ctl','display.sock',*(['frames'] if bundled else []))):break
@@ -351,6 +366,7 @@ def session(base,runtime,assets,*,test_monitor=False):
                     # The app connects to the first one it is told about.
                     if bundled:print('@frames '+str(work/'frames'),flush=True)
                     print('@screen '+str(work/'display.sock'),flush=True)
+                    print('@sound '+str(work/'snd'),flush=True)
                     def send(data):
                         channel.sendall((data+'\n').encode())
                     def inputs():
@@ -375,6 +391,10 @@ def session(base,runtime,assets,*,test_monitor=False):
                         with channel.makefile('rb') as stream:
                             for raw in stream:
                                 if raw.startswith(b'film'):continue
+                                if raw.startswith(b'shape '):
+                                    number,path=keep_shape(raw,work)
+                                    if path:print(f'@shape {number} {path}',flush=True)
+                                    continue
                                 line=raw[:512].decode(errors='replace').strip()
                                 if line.startswith(('pointer ready','cursor ','state ','error ','apps ','again ','frames ','asleep ','reveal','hello ')):
                                     print('@guest '+line,flush=True)

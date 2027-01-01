@@ -46,7 +46,7 @@
 
 手机旁边有音量、电源、Home、后台、上一页和设置。Home 模拟从屏幕下方向上滑，后台会多停一下。首次设置期间部分手势可能被系统拦住。银色边框可以在左下角关掉。
 
-电脑里点击画面就能把键盘焦点交给虚拟机，右上角可以切换全屏。macOS 保留的快捷键不一定传得进去。鼠标目前模拟触摸，声音还没有接到 Mac 上。
+电脑里点击画面就能把键盘焦点交给虚拟机，右上角可以切换全屏。macOS 保留的快捷键不一定传得进去。声音从 Mac 播放。鸿蒙应用录音时会使用 Mac 的麦克风，第一次使用时 macOS 会请求权限。
 
 如果卡住了，可以到「设备文件」里找对应设备的 `harmony.log`，带上 Mac 芯片、系统版本和最后几行日志去 [Issues](https://github.com/Eason206/Macmony/issues) 找我。记得先遮掉个人信息。
 
@@ -92,7 +92,7 @@ Keep at least 19 GB free for the phone and 34 GB for the PC. The old "Recovery T
 
 Next to the phone screen are volume, power, Home, recent apps, back, and settings buttons. Home simulates a swipe up from the bottom of the screen, and recent apps pauses a little longer. Some gestures may be intercepted by the system during first-time setup. You can hide the silver bezel from the bottom-left corner.
 
-On the PC image, click the screen to give keyboard focus to the VM; use the top-right corner to toggle full screen. Some macOS shortcuts may not be passed through. The mouse currently emulates touch, and audio is not connected to the Mac yet.
+On the PC image, click the screen to give keyboard focus to the VM; use the top-right corner to toggle full screen. Some macOS shortcuts may not be passed through. Sound plays on the Mac. HarmonyOS apps that record use the microphone of the Mac, and macOS asks for permission the first time.
 
 If the VM gets stuck, open "Device Files" (设备文件) and find that device's `harmony.log`. Report it on [Issues](https://github.com/Eason206/Macmony/issues) with your Mac chip, macOS version, and the last few log lines. Please redact your personal information first.
 

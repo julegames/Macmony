@@ -53,6 +53,9 @@ final class Session: ObservableObject {
     // draws the pointer itself.
     var guestCursor:Int? { didSet {if guestCursor != oldValue {cursorChanged?()}} }
     var cursorChanged:(()->Void)?
+    // HarmonyOS's own images for its pointer, by shape.
+    private(set) var guestCursors:[Int:NSCursor]=[:]
+    private var sound:GuestSound?
     @Published var desktopReady=false
     @Published var lite=true
     @Published var network=false
@@ -170,6 +173,24 @@ final class Session: ObservableObject {
             return "\(x) \(y)"
         }
         send("drag \(coord(from)) \(coord(to)) \(Int(duration*1000))")
+    }
+    private func connectSound(_ path:String,task:Process) {
+        guard sound==nil,path.hasPrefix("/tmp/macmony-"),path.hasSuffix("/snd"),!path.contains(".."),process===task else {return}
+        sound=try? GuestSound(path:path)
+    }
+    private func keepCursor(_ shape:Int,_ path:String) {
+        guard path.hasPrefix("/tmp/macmony-"),path.hasSuffix(".svg"),!path.contains(".."),
+              let image=NSImage(contentsOfFile:path) else {return}
+        // Some of the files give another size, all are drawn on 40 by 40.
+        image.size=NSSize(width:40,height:40)
+        let tip:NSPoint
+        switch shape {
+        case 0,14,15,20: tip = .zero
+        case 19: tip=NSPoint(x:5.5,y:0)
+        default: tip=NSPoint(x:20,y:20)
+        }
+        guestCursors[shape]=NSCursor(image:image,hotSpot:tip)
+        if shape==guestCursor {cursorChanged?()}
     }
     private func connectDisplay(_ path:String, task:Process) {
         guard !displaying, path.hasPrefix("/tmp/macmony-"), path.hasSuffix("/display.sock") || path.hasSuffix("/frames"),
@@ -314,7 +335,7 @@ final class Session: ObservableObject {
         var environment=ProcessInfo.processInfo.environment
         environment["MACMONY_CPUS"]=String(cpus)
         environment["MACMONY_RAM"]=String(memory)
-        mouseAvailable=false;desktopReady=false;guestCursor=nil
+        mouseAvailable=false;desktopReady=false;guestCursor=nil;guestCursors=[:]
         environment["MACMONY_QUALITY"]=quality
         sessionNetwork = network && ["install","boot"].contains(mode)
         environment["MACMONY_LITE"]=lite && !pc ? "1":"0"
@@ -362,6 +383,10 @@ final class Session: ObservableObject {
                             self.connectDisplay(String(line.dropFirst(8)),task:task)
                         } else if line.hasPrefix("@screen ") {
                             self.connectDisplay(String(line.dropFirst(8)),task:task)
+                        } else if line.hasPrefix("@sound ") {
+                            self.connectSound(String(line.dropFirst(7)),task:task)
+                        } else if line.hasPrefix("@shape "), parts.count==3, let shape=Int(parts[1]) {
+                            self.keepCursor(shape,String(parts[2]))
                         } else if line.hasPrefix("@guest ") {
                             let phase = String(line.dropFirst(7))
                             if phase=="pointer ready" {self.mouseAvailable=true}
@@ -436,6 +461,8 @@ final class Session: ObservableObject {
                 self.guestKeys=false
                 self.displaying=false
                 self.screen=nil
+                self.sound?.close()
+                self.sound=nil
                 self.show(nil,nil)
                 self.process=nil
                 self.action=""

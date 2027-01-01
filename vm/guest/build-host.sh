@@ -13,7 +13,7 @@ cp "$(dirname "$0")/desktop.inc" "$out/desktop.inc"
 git -C "$checkout" archive "$revision" ios/guest protocol LICENSE | tar -xf - -C "$work"
 cp "$out/desktop.inc" "$work/ios/guest/desktop.inc"
 cp "$(dirname "$0")/pointer.py" "$work/pointer.py"
-cp "$(dirname "$0")/screen.py" "$work/screen.py"
+cp "$(dirname "$0")/screen.py" "$(dirname "$0")/sound.py" "$(dirname "$0")/front.c" "$work/"
 cd "$work"
 # Keep upstream's oobe_page.json, which removes Huawei's activation-lock and
 # recovery-key pages from the first-boot guide (the same four keys as Droidmony).
@@ -58,7 +58,19 @@ host.write_text(src.replace(mount,mount.replace('"erofs"',fs)))
 PY
 python3 pointer.py
 python3 screen.py
+python3 sound.py
 gccdir=$(find "$root/usr/lib/gcc/aarch64-alpine-linux-musl" -mindepth 1 -maxdepth 1 -type d | head -1)
+# The Vulkan driver runs inside HarmonyOS's programs, with their C library. Only
+# its name and those of its functions are needed here.
+printf '.globl %s\n.type %s,%%function\n%s: ret\n' dlopen dlopen dlopen dlsym dlsym dlsym \
+    strcmp strcmp strcmp memset memset memset memcpy memcpy memcpy > libc.s
+elf='clang --target=aarch64-linux-musl -fuse-ld=lld -nostdlib -shared'
+$elf -Wl,-soname,libc.so libc.s -o libc.so
+$elf -O2 -Wall -fPIC -fvisibility=hidden -fno-stack-protector -mno-outline-atomics -march=armv8-a \
+    -isystem "$root/usr/include" -isystem "${HOMEBREW_PREFIX:-/opt/homebrew}/opt/vulkan-headers/include" \
+    -Wl,-soname,vulkan.mac.so -Wl,--no-undefined -Wl,-z,max-page-size=16384 front.c libc.so -o vulkan_mac_so
+llvm-strip vulkan_mac_so
+xxd -i vulkan_mac_so > ios/guest/front.inc
 clang++ --target=aarch64-alpine-linux-musl --sysroot="$root" --gcc-install-dir="$gccdir" \
     -stdlib=libstdc++ -static -std=c++20 -O2 -march=armv8-a -fno-exceptions \
     -ffunction-sections -Wl,--gc-sections --ld-path="$(command -v ld.lld)" \
@@ -66,4 +78,4 @@ clang++ --target=aarch64-alpine-linux-musl --sysroot="$root" --gcc-install-dir="
 llvm-strip "$out/host"
 printf '%s\n' "$revision" > "$out/source-revision"
 cp LICENSE "$out/guest-license"
-tar -czf "$out/guest-source.tar.gz" LICENSE protocol ios/guest/*.cc ios/guest/*.h ios/guest/desktop.inc
+tar -czf "$out/guest-source.tar.gz" LICENSE protocol ios/guest/*.cc ios/guest/*.h ios/guest/*.inc front.c

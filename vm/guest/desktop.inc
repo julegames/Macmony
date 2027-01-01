@@ -1,6 +1,8 @@
 // Macmony adaptation for the PC product. Compiled in iDroidmony's guest
 // preparation translation unit. Everything written here is in its generated
 // overlay; Huawei's mounted images remain read-only.
+#include "front.inc"
+
 // Nearly all of the PC's themes, the default one included, show a video that only
 // the laptop's own decoder can play. Without it the wallpaper stays black. Each
 // theme has a still picture as well, so describe it the way the still themes are.
@@ -45,11 +47,16 @@ static void macmony_pc_drivers() {
     using std::string;
     macmony_wallpapers();
     macmony_pointer();
+    // The PC has a sound policy of its own, which goes before the one that
+    // iDroidmony adapts. Its fast pipes need Huawei's sound chip.
+    amend("chip_prod/etc/audio/audio_policy_config.xml",adjust_sound);
     const string directory = "vendor/etc/vulkan/icd.d";
     const auto icd=read_file("/g/files/"+directory+"/vulkan_driver_v200.json");
     if(!icd.empty()) {
         empty_dir(directory);
-        write_file(gen(directory+"/vulkan_driver_v210.json"),icd);
+        write_file(gen(directory+"/vulkan_driver_v210.json"),replace_all(icd,"vulkan.msh.so","vulkan.mac.so"));
+        // See front.c.
+        write_file(gen("vendor/lib64/passthrough/vulkan.mac.so"),string((const char*)vulkan_mac_so,vulkan_mac_so_len),0755);
     }
     const string hosts = "vendor/etc/init.msh.cfg";
     string cfg=read_file("/g/files/"+hosts);

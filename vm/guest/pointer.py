@@ -2,32 +2,57 @@
 from pathlib import Path
 p=Path('ios/guest/host.cc')
 s=p.read_text()
-s='#include <cmath>\n#define MACMONY_STEP 0.00379 // pixels for a step at one dot per inch, measured\n'+s
+s='#include <cmath>\n#include <map>\n#define MACMONY_STEP 0.00379 // pixels for a step at one dot per inch, measured\n'+s
 order="static void order(const std::string&l){"
 assert s.count(order)==1
 s=s.replace(order,r'''
-// The Mac draws the pointer, which is ahead of any picture from here. HarmonyOS
-// gets empty images for the shapes that the Mac has too, and tells which it wants.
+// The Mac draws the pointer, which is ahead of any picture from here. It gets
+// HarmonyOS's own images for that, and HarmonyOS gets empty ones instead. It still
+// tells which shape it wants.
 static std::atomic<uint64_t> shape_asked{0};
 static const std::string shape_none="<svg width=\"40px\" height=\"40px\" viewBox=\"0 0 40 40\" version=\"1.1\" xmlns=\"http://www.w3.org/2000/svg\"></svg>\n";
+static std::map<int,std::string> shape_images;
+static const struct {const char*name; int id;} shape_names[]={
+    {"East",1},{"West",2},{"South",3},{"North",4},{"West_East",5},{"North_South",6},{"North_East",7},
+    {"North_West",8},{"South_East",9},{"South_West",10},{"North_East_South_West",11},
+    {"North_West_South_East",12},{"Cross",13},{"Copy",14},{"Forbid",15},{"Hand_Grabbing",17},
+    {"Hand_Open",18},{"Hand_Pointing",19},{"Help",20},{"Move",21},{"Resize_Left_Right",22},
+    {"Resize_Up_Down",23},{"Text_Cursor",26},{"Zoom_In",27},{"Zoom_Out",28},
+    {"Horizontal_Text_Cursor",39},{"Cursor_Cross",40},{"Default",0}};
+static void shape_send() {
+    static const char digits[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for(auto&[id,image]:shape_images) {
+        std::string text="shape "+std::to_string(id)+" ";
+        for(size_t i=0;i<image.size();i+=3) {
+            uint32_t v=0;
+            for(size_t j=0;j<3;j++)v=v<<8|(i+j<image.size()?(uint8_t)image[i+j]:0);
+            for(size_t j=0;j<4;j++)text+=i+j<=image.size()?digits[v>>(18-6*j)&63]:'=';
+        }
+        line(text+"\n");
+    }
+}
 static bool shape_hide() {
     const std::string at=ROOT "/data/service/el1/public/multimodalinput/mouse_icon/";
     struct stat s;
     if(stat((at+"Default.svg").c_str(),&s))return false;
-    for(auto name:{"East","West","South","North","West_East","North_South","North_East","North_West",
-                   "South_East","South_West","North_East_South_West","North_West_South_East","Cross","Copy",
-                   "Forbid","Hand_Grabbing","Hand_Open","Hand_Pointing","Resize_Left_Right","Resize_Up_Down",
-                   "Text_Cursor","Zoom_In","Zoom_Out","Horizontal_Text_Cursor","Cursor_Cross","Default"}) {
+    for(auto&[name,id]:shape_names) {
         const std::string file=at+name+".svg";
-        if(!stat(file.c_str(),&s) && s.st_size!=(off_t)shape_none.size() && !write_file(file,shape_none,0644))return false;
+        if(stat(file.c_str(),&s) || s.st_size==(off_t)shape_none.size())continue;
+        const std::string image=read_file(file);
+        // Still being unpacked: the next round takes it.
+        if(image.find("</svg>")==image.npos)continue;
+        shape_images[id]=image;
+        if(!write_file(file,shape_none,0644))return false;
     }
     return true;
 }
 static void shape_watch() {
     // HarmonyOS unpacks the images when it starts and keeps the first one it reads.
     while(input[3]<0) {shape_hide(); usleep(20000);}
+    size_t sent=0;
     int told=-2;
     for(;;usleep(60000)) {
+        if(sent!=shape_images.size()) {sent=shape_images.size(); shape_send();}
         if(ms()-shape_asked>600 || stopping || !shape_hide())continue;
         const std::string d=result("hidumper -s MultimodalInput -a -c 2>/dev/null",true,2000);
         auto at=d.find("currentMouseStyle");
