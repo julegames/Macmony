@@ -1,8 +1,6 @@
 diff -ruN a/server/render_context.c b/server/render_context.c
 --- a/server/render_context.c
-
 +++ b/server/render_context.c
-
 @@ -9,6 +9,10 @@
  #include <sys/mman.h>
  #include <sys/socket.h>
@@ -36,9 +34,7 @@ diff -ruN a/server/render_context.c b/server/render_context.c
  static const char *ctx_name_expansions[] = {
 diff -ruN a/src/venus/vkr_context.c b/src/venus/vkr_context.c
 --- a/src/venus/vkr_context.c
-
 +++ b/src/venus/vkr_context.c
-
 @@ -337,6 +337,15 @@
      * - vkGetMemoryFdPropertiesKHR for dma_buf fd properties query
      */
@@ -83,9 +79,7 @@ diff -ruN a/src/venus/vkr_context.c b/src/venus/vkr_context.c
  }
 diff -ruN a/src/venus/vkr_device.c b/src/venus/vkr_device.c
 --- a/src/venus/vkr_device.c
-
 +++ b/src/venus/vkr_device.c
-
 @@ -12,6 +12,7 @@
  #include "vkr_descriptor_set.h"
  #include "vkr_device_memory.h"
@@ -98,7 +92,7 @@ diff -ruN a/src/venus/vkr_device.c b/src/venus/vkr_device.c
     mtx_init(&dev->object_mutex, mtx_plain);
     list_inithead(&dev->objects);
  
-+   vkr_device_pipeline_cache_init(dev);
++   vkr_device_pipeline_cache_init(dev, ctx->debug_name);
 +
     list_add(&dev->base.track_head, &physical_dev->devices);
  
@@ -125,30 +119,38 @@ diff -ruN a/src/venus/vkr_device.c b/src/venus/vkr_device.c
        vk->DestroyDevice(device, NULL);
 diff -ruN a/src/venus/vkr_device.h b/src/venus/vkr_device.h
 --- a/src/venus/vkr_device.h
-
 +++ b/src/venus/vkr_device.h
-
-@@ -29,6 +29,14 @@
+@@ -8,6 +8,8 @@
+ 
+ #include "vkr_common.h"
+ 
++#include <pthread.h>
++
+ #include "venus-protocol/vn_protocol_renderer_util.h"
+ 
+ #include "vkr_context.h"
+@@ -29,6 +31,17 @@
  
     /* set when the physical device emulates dma_buf on top of host memory */
     PFN_vkGetMemoryHostPointerPropertiesEXT GetMemoryHostPointerPropertiesEXT;
 +
-+   /* process-wide persistent pipeline cache backed onto this VkDevice */
++   /* the pipeline cache behind every pipeline, kept in a file by a thread */
 +   struct vkr_object host_pipeline_cache;
-+   mtx_t host_pipeline_cache_mutex;
-+   bool host_pipeline_cache_dirty;
++   char *host_pipeline_cache_path;
++   bool host_pipeline_cache_has_thread;
++   pthread_t host_pipeline_cache_thread;
++   pthread_mutex_t host_pipeline_cache_mutex;
++   pthread_cond_t host_pipeline_cache_cond;
 +   uint32_t host_pipeline_cache_adds;
-+   uint32_t host_pipeline_cache_gen;
-+   int64_t host_pipeline_cache_last_save_sec;
++   bool host_pipeline_cache_stop;
++   bool host_pipeline_cache_save_last;
  };
  VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
  
 diff -ruN a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
 --- a/src/venus/vkr_device_memory.c
-
 +++ b/src/venus/vkr_device_memory.c
-
-@@ -5,6 +5,11 @@
+@@ -5,7 +5,13 @@
  
  #include "vkr_device_memory.h"
  
@@ -158,9 +160,11 @@ diff -ruN a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
 +#endif
 +
  #include <math.h>
++#include <strings.h>
  
  #include "venus-protocol/vn_protocol_renderer_transport.h"
-@@ -274,6 +279,36 @@
+ 
+@@ -274,6 +280,36 @@
     return shm;
  }
  
@@ -197,7 +201,7 @@ diff -ruN a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
  static void
  vkr_shm_free(struct vkr_shm *shm)
  {
-@@ -281,7 +316,8 @@
+@@ -281,7 +317,8 @@
        return;
  
     munmap(shm->ptr, shm->size);
@@ -207,7 +211,16 @@ diff -ruN a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
     free(shm);
  }
  
-@@ -304,16 +340,50 @@
+@@ -295,7 +332,7 @@
+    struct vkr_physical_device *physical_dev = dev->physical_device;
+ 
+    VkMemoryAllocateInfo *alloc_info = (VkMemoryAllocateInfo *)args->pAllocateInfo;
+-   const uint32_t mem_type_index = alloc_info->memoryTypeIndex;
++   uint32_t mem_type_index = alloc_info->memoryTypeIndex;
+    if (unlikely(mem_type_index >= physical_dev->memory_properties.memoryTypeCount)) {
+       args->ret = VK_ERROR_UNKNOWN;
+       return;
+@@ -304,16 +341,67 @@
     /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
     VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
     VkImportMemoryResourceInfoMESA *res_info = NULL;
@@ -247,6 +260,23 @@ diff -ruN a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
 +         alloc_info->allocationSize = shm->size;
  
 -      prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
++         /* Only host visible memory can be imported. A guest that asks for another
++          * type does not hear of the failure until it binds the memory, which is
++          * fatal to its ring, so give it the nearest type that works.
++          */
++         VkMemoryHostPointerPropertiesEXT host_props = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++         };
++         if (dev->GetMemoryHostPointerPropertiesEXT(
++                dev->base.handle.device,
++                VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, shm->ptr,
++                &host_props) == VK_SUCCESS &&
++             host_props.memoryTypeBits &&
++             !(host_props.memoryTypeBits & (1u << mem_type_index))) {
++            mem_type_index = ffs(host_props.memoryTypeBits) - 1;
++            alloc_info->memoryTypeIndex = mem_type_index;
++         }
++
 +         /* The host has no fd handle types to be asked for. */
 +         VkBaseInStructure *prev_of_export = vkr_find_prev_struct(
 +            alloc_info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
@@ -263,7 +293,7 @@ diff -ruN a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
     }
  
     VkExportMemoryAllocateInfo *export_info =
-@@ -338,9 +408,7 @@
+@@ -338,9 +426,7 @@
     uint32_t valid_fd_types = 0;
     int udmabuf_fd = -1;
     void *gbm_bo = NULL;
@@ -273,7 +303,7 @@ diff -ruN a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
  
     /* Importing host memory is the only way this host can hand memory out as an
      * fd, so it has to cover everything the guest may want an fd for: host
-@@ -564,6 +632,26 @@
+@@ -564,6 +650,26 @@
        return;
     }
  
@@ -300,7 +330,7 @@ diff -ruN a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
     if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
        args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
        return;
-@@ -653,6 +741,10 @@
+@@ -653,6 +759,10 @@
     }
  
     if (mem->shm) {
@@ -313,9 +343,7 @@ diff -ruN a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
           .type = VIRGL_RESOURCE_FD_SHM,
 diff -ruN a/src/venus/vkr_image.c b/src/venus/vkr_image.c
 --- a/src/venus/vkr_image.c
-
 +++ b/src/venus/vkr_image.c
-
 @@ -21,6 +21,37 @@
        ext_create_info->handleTypes &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
  }
@@ -373,9 +401,7 @@ diff -ruN a/src/venus/vkr_image.c b/src/venus/vkr_image.c
     vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
 diff -ruN a/src/venus/vkr_library.c b/src/venus/vkr_library.c
 --- a/src/venus/vkr_library.c
-
 +++ b/src/venus/vkr_library.c
-
 @@ -43,7 +43,11 @@
        return true;
  
@@ -389,18 +415,76 @@ diff -ruN a/src/venus/vkr_library.c b/src/venus/vkr_library.c
     if (lib->handle == NULL)
        lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
     if (lib->handle == NULL)
+diff -ruN a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -756,6 +756,23 @@
+    }
+ }
+ 
++/* MoltenVK 1.4.2 says that depth and stencil images can be copied by the host,
++ * but then has no memory type for them: an image with that usage gets
++ * memoryTypeBits 0. OpenGL in the guest trusts the promise, so every depth
++ * texture failed with GL_OUT_OF_MEMORY, and the browser had no WebGL. Without
++ * the promise the guest copies on the GPU.
++ */
++static bool
++vkr_format_lacks_host_copy(VkFormat format)
++{
++#ifdef __APPLE__
++   return format >= VK_FORMAT_D16_UNORM && format <= VK_FORMAT_D32_SFLOAT_S8_UINT;
++#else
++   (void)format;
++   return false;
++#endif
++}
++
+ static void
+ vkr_dispatch_vkGetPhysicalDeviceFormatProperties2(
+    UNUSED struct vn_dispatch_context *dispatch,
+@@ -769,6 +786,15 @@
+    vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
+                                           args->pFormatProperties);
+ 
++   if (vkr_format_lacks_host_copy(args->format)) {
++      VkFormatProperties3 *props3 =
++         vkr_find_struct(args->pFormatProperties->pNext, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
++      if (props3) {
++         props3->linearTilingFeatures &= ~VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
++         props3->optimalTilingFeatures &= ~VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
++      }
++   }
++
+    /* emulate support for drm format modifiers */
+    if (!physical_dev->EXT_image_drm_format_modifier) {
+       VkDrmFormatModifierPropertiesListEXT* drm_props_list =
+@@ -800,6 +826,12 @@
+    struct vkr_physical_device *physical_dev =
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
++
++   if ((args->pImageFormatInfo->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
++       vkr_format_lacks_host_copy(args->pImageFormatInfo->format)) {
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      return;
++   }
+ 
+    /* filter unsupported drm format modifiers */
+    if (!physical_dev->EXT_image_drm_format_modifier) {
 diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
 --- a/src/venus/vkr_pipeline.c
-
 +++ b/src/venus/vkr_pipeline.c
-
-@@ -5,9 +5,513 @@
+@@ -5,9 +5,468 @@
  
  #include "vkr_pipeline.h"
  
 +#include <errno.h>
 +#include <fcntl.h>
 +#include <pthread.h>
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#endif
++#include <stdatomic.h>
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
@@ -412,304 +496,255 @@ diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
  #include "vkr_pipeline_gen.h"
 +#include "vkr_render_pass.h"
  
-+#define VKR_HOST_CACHE_MAX_BYTES (128u * 1024u * 1024u)
++/* The shaders an application has used are kept in a file of its own, so that they are
++ * ready the next time. Reading that file compiles every shader in it, which takes
++ * seconds when macOS has not seen them before, and saving it serializes the cache. A
++ * thread per device does both, so that drawing never waits for either.
++ */
++#define VKR_HOST_CACHE_MAX_BYTES (32u * 1024u * 1024u)
++#define VKR_HOST_CACHE_IDLE_SEC 3
 +
-+static pthread_mutex_t vkr_host_cache_lock = PTHREAD_MUTEX_INITIALIZER;
-+static bool vkr_host_cache_loaded;
-+static uint8_t *vkr_host_cache_data;
-+static size_t vkr_host_cache_size;
-+static uint32_t vkr_host_cache_gen;
-+static uint32_t vkr_host_cache_tmp_seq;
-+static char *vkr_host_cache_path;
-+
-+static int64_t
-+vkr_monotonic_sec(void)
++static char *
++vkr_host_cache_path(const char *name)
 +{
-+   struct timespec ts;
-+   if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
-+      return (int64_t)ts.tv_sec;
-+   return 0;
++   const char *base = getenv("MACMONY_VK_PIPELINE_CACHE");
++   if (!base || !base[0] || !name || !name[0])
++      return NULL;
++
++   /* The name comes from the guest. */
++   char safe[64];
++   size_t len = 0;
++   for (; name[len] && len < sizeof(safe) - 1; len++) {
++      const char c = name[len];
++      const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                      (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
++      safe[len] = ok ? c : '_';
++   }
++   safe[len] = '\0';
++
++   const size_t size = strlen(base) + 1 + len + 1;
++   char *path = malloc(size);
++   if (path)
++      snprintf(path, size, "%s.%s", base, safe);
++   return path;
++}
++
++static uint8_t *
++vkr_host_cache_read(const char *path, size_t *out_size)
++{
++   const int fd = open(path, O_RDONLY | O_CLOEXEC);
++   if (fd < 0)
++      return NULL;
++
++   struct stat st;
++   uint8_t *buf = NULL;
++   size_t off = 0;
++   if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size <= VKR_HOST_CACHE_MAX_BYTES)
++      buf = malloc(st.st_size);
++   while (buf && off < (size_t)st.st_size) {
++      const ssize_t r = read(fd, buf + off, st.st_size - off);
++      if (r < 0 && errno == EINTR)
++         continue;
++      if (r <= 0) {
++         free(buf);
++         buf = NULL;
++         break;
++      }
++      off += r;
++   }
++   close(fd);
++   *out_size = off;
++   return buf;
 +}
 +
  static void
-+vkr_host_cache_load_locked(void)
++vkr_host_cache_write(const char *path, const uint8_t *data, size_t size)
 +{
-+   if (vkr_host_cache_loaded)
-+      return;
-+   vkr_host_cache_loaded = true;
-+
-+   const char *env = getenv("MACMONY_VK_PIPELINE_CACHE");
-+   if (!env || !env[0])
-+      return;
-+
-+   vkr_host_cache_path = strdup(env);
-+   if (!vkr_host_cache_path)
-+      return;
-+
-+   int fd = open(env, O_RDONLY | O_CLOEXEC);
-+   if (fd < 0)
-+      return;
-+
-+   struct stat st;
-+   if (fstat(fd, &st) == 0 && st.st_size > 0 &&
-+       (uint64_t)st.st_size <= VKR_HOST_CACHE_MAX_BYTES) {
-+      size_t sz = (size_t)st.st_size;
-+      uint8_t *buf = malloc(sz);
-+      if (buf) {
-+         size_t off = 0;
-+         while (off < sz) {
-+            ssize_t r = read(fd, buf + off, sz - off);
-+            if (r < 0) {
-+               if (errno == EINTR)
-+                  continue;
-+               break;
-+            }
-+            if (r == 0)
-+               break;
-+            off += (size_t)r;
-+         }
-+         if (off == sz) {
-+            vkr_host_cache_data = buf;
-+            vkr_host_cache_size = sz;
-+            vkr_host_cache_gen = 1;
-+         } else {
-+            free(buf);
-+         }
-+      }
-+   }
-+   close(fd);
-+}
-+
-+static void
-+vkr_host_cache_write_atomic(const char *path,
-+                            uint32_t seq,
-+                            const uint8_t *data,
-+                            size_t size)
-+{
-+   size_t len = strlen(path) + 40;
++   static atomic_uint seq;
++   const size_t len = strlen(path) + 40;
 +   char *tmp = malloc(len);
 +   if (!tmp)
 +      return;
-+   snprintf(tmp, len, "%s.tmp.%ld.%u", path, (long)getpid(), seq);
++   snprintf(tmp, len, "%s.tmp.%ld.%u", path, (long)getpid(), atomic_fetch_add(&seq, 1));
 +
-+   int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-+   if (fd < 0) {
-+      free(tmp);
-+      return;
-+   }
-+
-+   size_t off = 0;
-+   while (off < size) {
-+      ssize_t w = write(fd, data + off, size - off);
-+      if (w < 0) {
-+         if (errno == EINTR)
++   const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++   if (fd >= 0) {
++      size_t off = 0;
++      while (off < size) {
++         const ssize_t w = write(fd, data + off, size - off);
++         if (w < 0 && errno == EINTR)
 +            continue;
-+         break;
++         if (w <= 0)
++            break;
++         off += w;
 +      }
-+      off += (size_t)w;
-+   }
-+   const bool ok = (off == size) && (close(fd) == 0);
-+   if (!ok) {
-+      if (off != size)
-+         close(fd);
-+      unlink(tmp);
-+   } else if (rename(tmp, path) != 0) {
-+      unlink(tmp);
++      const bool closed = close(fd) == 0;
++      if (off != size || !closed || rename(tmp, path) != 0)
++         unlink(tmp);
 +   }
 +   free(tmp);
 +}
 +
-+void
-+vkr_device_pipeline_cache_init(struct vkr_device *dev)
++static void
++vkr_host_cache_load(struct vkr_device *dev)
 +{
 +   struct vn_device_proc_table *vk = &dev->proc_table;
-+   mtx_init(&dev->host_pipeline_cache_mutex, mtx_plain);
++   const VkDevice device = dev->base.handle.device;
++   size_t size = 0;
++   uint8_t *data = vkr_host_cache_read(dev->host_pipeline_cache_path, &size);
++   if (!data)
++      return;
++
++   /* Fill a cache nobody draws with, and only then hand its contents over. */
++   const VkPipelineCacheCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
++      .initialDataSize = size,
++      .pInitialData = data,
++   };
++   VkPipelineCache loaded = VK_NULL_HANDLE;
++   if (vk->CreatePipelineCache(device, &info, NULL, &loaded) == VK_SUCCESS) {
++      vk->MergePipelineCaches(device, dev->host_pipeline_cache.handle.pipeline_cache, 1,
++                              &loaded);
++      vk->DestroyPipelineCache(device, loaded, NULL);
++   }
++   free(data);
++}
++
++static void
++vkr_host_cache_save(struct vkr_device *dev)
++{
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   const VkDevice device = dev->base.handle.device;
++   const VkPipelineCache cache = dev->host_pipeline_cache.handle.pipeline_cache;
++   size_t size = 0;
++   if (vk->GetPipelineCacheData(device, cache, &size, NULL) != VK_SUCCESS || !size ||
++       size > VKR_HOST_CACHE_MAX_BYTES)
++      return;
++
++   /* Another device of the same application may have saved more already. */
++   struct stat st;
++   if (stat(dev->host_pipeline_cache_path, &st) == 0 && (size_t)st.st_size >= size &&
++       st.st_size <= VKR_HOST_CACHE_MAX_BYTES)
++      return;
++
++   uint8_t *data = malloc(size);
++   if (data && vk->GetPipelineCacheData(device, cache, &size, data) == VK_SUCCESS)
++      vkr_host_cache_write(dev->host_pipeline_cache_path, data, size);
++   free(data);
++}
++
++static void *
++vkr_host_cache_thread(void *arg)
++{
++   struct vkr_device *dev = arg;
++#ifdef __APPLE__
++   pthread_setname_np("vkr-cache");
++   pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
++#endif
++
++   vkr_host_cache_load(dev);
++
++   pthread_mutex_lock(&dev->host_pipeline_cache_mutex);
++   while (!dev->host_pipeline_cache_stop) {
++      if (!dev->host_pipeline_cache_adds) {
++         pthread_cond_wait(&dev->host_pipeline_cache_cond, &dev->host_pipeline_cache_mutex);
++         continue;
++      }
++
++      /* Wait for a pause in which no new pipelines show up. */
++      const uint32_t adds = dev->host_pipeline_cache_adds;
++      struct timespec until;
++      clock_gettime(CLOCK_REALTIME, &until);
++      until.tv_sec += VKR_HOST_CACHE_IDLE_SEC;
++      while (!dev->host_pipeline_cache_stop &&
++             pthread_cond_timedwait(&dev->host_pipeline_cache_cond,
++                                    &dev->host_pipeline_cache_mutex, &until) != ETIMEDOUT)
++         ;
++      if (dev->host_pipeline_cache_stop || adds != dev->host_pipeline_cache_adds)
++         continue;
++
++      dev->host_pipeline_cache_adds = 0;
++      pthread_mutex_unlock(&dev->host_pipeline_cache_mutex);
++      vkr_host_cache_save(dev);
++      pthread_mutex_lock(&dev->host_pipeline_cache_mutex);
++   }
++   const bool save = dev->host_pipeline_cache_adds && dev->host_pipeline_cache_save_last;
++   pthread_mutex_unlock(&dev->host_pipeline_cache_mutex);
++
++   if (save)
++      vkr_host_cache_save(dev);
++   return NULL;
++}
++
++void
++vkr_device_pipeline_cache_init(struct vkr_device *dev, const char *name)
++{
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   pthread_mutex_init(&dev->host_pipeline_cache_mutex, NULL);
++   pthread_cond_init(&dev->host_pipeline_cache_cond, NULL);
 +   dev->host_pipeline_cache.type = VK_OBJECT_TYPE_PIPELINE_CACHE;
 +   dev->host_pipeline_cache.handle.pipeline_cache = VK_NULL_HANDLE;
-+   dev->host_pipeline_cache_dirty = false;
-+   dev->host_pipeline_cache_adds = 0;
-+   dev->host_pipeline_cache_gen = 0;
-+   dev->host_pipeline_cache_last_save_sec = 0;
 +
 +   if (!vk->CreatePipelineCache || !vk->DestroyPipelineCache ||
 +       !vk->GetPipelineCacheData || !vk->MergePipelineCaches)
 +      return;
 +
-+   uint8_t *seed = NULL;
-+   size_t seed_size = 0;
-+   uint32_t seed_gen = 0;
-+
-+   pthread_mutex_lock(&vkr_host_cache_lock);
-+   vkr_host_cache_load_locked();
-+   if (vkr_host_cache_data && vkr_host_cache_size) {
-+      seed = malloc(vkr_host_cache_size);
-+      if (seed) {
-+         memcpy(seed, vkr_host_cache_data, vkr_host_cache_size);
-+         seed_size = vkr_host_cache_size;
-+         seed_gen = vkr_host_cache_gen;
-+      }
-+   }
-+   pthread_mutex_unlock(&vkr_host_cache_lock);
-+
-+   VkPipelineCacheCreateInfo ci = {
++   const VkPipelineCacheCreateInfo info = {
 +      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
-+      .initialDataSize = seed_size,
-+      .pInitialData = seed,
 +   };
 +   VkPipelineCache cache = VK_NULL_HANDLE;
-+   if (vk->CreatePipelineCache(dev->base.handle.device, &ci, NULL, &cache) != VK_SUCCESS &&
-+       seed_size > 0) {
-+      ci.initialDataSize = 0;
-+      ci.pInitialData = NULL;
-+      vk->CreatePipelineCache(dev->base.handle.device, &ci, NULL, &cache);
-+   }
-+   free(seed);
-+
++   if (vk->CreatePipelineCache(dev->base.handle.device, &info, NULL, &cache) != VK_SUCCESS)
++      return;
 +   dev->host_pipeline_cache.handle.pipeline_cache = cache;
-+   dev->host_pipeline_cache_gen = seed_gen;
-+}
 +
-+static void
-+vkr_device_pipeline_cache_sync(struct vkr_device *dev, bool force)
-+{
-+   if (dev->host_pipeline_cache.handle.pipeline_cache == VK_NULL_HANDLE)
-+      return;
-+
-+   struct vn_device_proc_table *vk = &dev->proc_table;
-+   const int64_t now = vkr_monotonic_sec();
-+
-+   mtx_lock(&dev->host_pipeline_cache_mutex);
-+   if (!dev->host_pipeline_cache_dirty) {
-+      mtx_unlock(&dev->host_pipeline_cache_mutex);
-+      return;
-+   }
-+   if (!force) {
-+      const bool first_flush =
-+         dev->host_pipeline_cache_last_save_sec == 0 &&
-+         dev->host_pipeline_cache_adds >= 8;
-+      const bool periodic_flush =
-+         dev->host_pipeline_cache_adds >= 24 &&
-+         (now - dev->host_pipeline_cache_last_save_sec) >= 8;
-+      if (!first_flush && !periodic_flush) {
-+         mtx_unlock(&dev->host_pipeline_cache_mutex);
-+         return;
-+      }
-+   }
-+   dev->host_pipeline_cache_dirty = false;
-+   dev->host_pipeline_cache_adds = 0;
-+   dev->host_pipeline_cache_last_save_sec = now ? now : 1;
-+
-+   /* Merge any newer entries persisted by other devices first so we stay monotonic. */
-+   uint8_t *global_copy = NULL;
-+   size_t global_size = 0;
-+   uint32_t global_gen = 0;
-+   pthread_mutex_lock(&vkr_host_cache_lock);
-+   if (vkr_host_cache_data && vkr_host_cache_size &&
-+       vkr_host_cache_gen != dev->host_pipeline_cache_gen) {
-+      global_copy = malloc(vkr_host_cache_size);
-+      if (global_copy) {
-+         memcpy(global_copy, vkr_host_cache_data, vkr_host_cache_size);
-+         global_size = vkr_host_cache_size;
-+         global_gen = vkr_host_cache_gen;
-+      }
-+   }
-+   pthread_mutex_unlock(&vkr_host_cache_lock);
-+
-+   if (global_copy) {
-+      const VkPipelineCacheCreateInfo ci = {
-+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
-+         .initialDataSize = global_size,
-+         .pInitialData = global_copy,
-+      };
-+      VkPipelineCache tmp = VK_NULL_HANDLE;
-+      if (vk->CreatePipelineCache(dev->base.handle.device, &ci, NULL, &tmp) == VK_SUCCESS) {
-+         vk->MergePipelineCaches(dev->base.handle.device,
-+                                 dev->host_pipeline_cache.handle.pipeline_cache, 1, &tmp);
-+         vk->DestroyPipelineCache(dev->base.handle.device, tmp, NULL);
-+         dev->host_pipeline_cache_gen = global_gen;
-+      }
-+      free(global_copy);
-+   }
-+
-+   size_t sz = 0;
-+   if (vk->GetPipelineCacheData(dev->base.handle.device,
-+                                dev->host_pipeline_cache.handle.pipeline_cache,
-+                                &sz, NULL) != VK_SUCCESS ||
-+       sz == 0 || sz > VKR_HOST_CACHE_MAX_BYTES) {
-+      mtx_unlock(&dev->host_pipeline_cache_mutex);
-+      return;
-+   }
-+
-+   uint8_t *buf = malloc(sz);
-+   if (!buf) {
-+      mtx_unlock(&dev->host_pipeline_cache_mutex);
-+      return;
-+   }
-+
-+   VkResult res = vk->GetPipelineCacheData(dev->base.handle.device,
-+                                           dev->host_pipeline_cache.handle.pipeline_cache,
-+                                           &sz, buf);
-+   mtx_unlock(&dev->host_pipeline_cache_mutex);
-+
-+   if (res != VK_SUCCESS || sz == 0) {
-+      free(buf);
-+      return;
-+   }
-+
-+   char *save_path = NULL;
-+   uint8_t *save_buf = NULL;
-+   size_t save_size = 0;
-+   uint32_t save_seq = 0;
-+
-+   pthread_mutex_lock(&vkr_host_cache_lock);
-+   if (!vkr_host_cache_data || sz > vkr_host_cache_size) {
-+      free(vkr_host_cache_data);
-+      vkr_host_cache_data = buf;
-+      vkr_host_cache_size = sz;
-+      vkr_host_cache_gen++;
-+      buf = NULL;
-+
-+      if (vkr_host_cache_path) {
-+         save_path = strdup(vkr_host_cache_path);
-+         save_buf = malloc(sz);
-+         if (save_path && save_buf) {
-+            memcpy(save_buf, vkr_host_cache_data, sz);
-+            save_size = sz;
-+            save_seq = ++vkr_host_cache_tmp_seq;
-+         } else {
-+            free(save_path);
-+            free(save_buf);
-+            save_path = NULL;
-+            save_buf = NULL;
-+         }
-+      }
-+   }
-+   const uint32_t new_gen = vkr_host_cache_gen;
-+   pthread_mutex_unlock(&vkr_host_cache_lock);
-+
-+   free(buf);
-+
-+   mtx_lock(&dev->host_pipeline_cache_mutex);
-+   dev->host_pipeline_cache_gen = new_gen;
-+   mtx_unlock(&dev->host_pipeline_cache_mutex);
-+
-+   if (save_path && save_buf) {
-+      vkr_host_cache_write_atomic(save_path, save_seq, save_buf, save_size);
-+      free(save_buf);
-+      free(save_path);
-+   }
++   dev->host_pipeline_cache_path = vkr_host_cache_path(name);
++   if (dev->host_pipeline_cache_path)
++      dev->host_pipeline_cache_has_thread =
++         pthread_create(&dev->host_pipeline_cache_thread, NULL, vkr_host_cache_thread,
++                        dev) == 0;
 +}
 +
 +void
 +vkr_device_pipeline_cache_fini(struct vkr_device *dev, bool destroy_vk)
 +{
-+   if (destroy_vk && dev->host_pipeline_cache.handle.pipeline_cache != VK_NULL_HANDLE) {
-+      vkr_device_pipeline_cache_sync(dev, true);
++   if (dev->host_pipeline_cache_has_thread) {
++      pthread_mutex_lock(&dev->host_pipeline_cache_mutex);
++      dev->host_pipeline_cache_stop = true;
++      dev->host_pipeline_cache_save_last = destroy_vk;
++      pthread_cond_signal(&dev->host_pipeline_cache_cond);
++      pthread_mutex_unlock(&dev->host_pipeline_cache_mutex);
++      pthread_join(dev->host_pipeline_cache_thread, NULL);
++   }
++   if (destroy_vk && dev->host_pipeline_cache.handle.pipeline_cache != VK_NULL_HANDLE)
 +      dev->proc_table.DestroyPipelineCache(
 +         dev->base.handle.device, dev->host_pipeline_cache.handle.pipeline_cache, NULL);
-+      dev->host_pipeline_cache.handle.pipeline_cache = VK_NULL_HANDLE;
-+   }
-+   mtx_destroy(&dev->host_pipeline_cache_mutex);
++   dev->host_pipeline_cache.handle.pipeline_cache = VK_NULL_HANDLE;
++   free(dev->host_pipeline_cache_path);
++   pthread_cond_destroy(&dev->host_pipeline_cache_cond);
++   pthread_mutex_destroy(&dev->host_pipeline_cache_mutex);
++}
++
++/* Every pipeline goes through the host's cache, whichever one the application names.
++ * Its own stays empty, so that it does not store a second copy of everything.
++ */
++static VkPipelineCache
++vkr_device_pipeline_cache_use(struct vkr_device *dev, VkPipelineCache cache)
++{
++   return dev->host_pipeline_cache.handle.pipeline_cache == VK_NULL_HANDLE
++             ? cache
++             : (VkPipelineCache)(uintptr_t)&dev->host_pipeline_cache;
++}
++
++static void
++vkr_device_pipeline_cache_added(struct vkr_device *dev, uint32_t count)
++{
++   if (!dev->host_pipeline_cache_has_thread)
++      return;
++   pthread_mutex_lock(&dev->host_pipeline_cache_mutex);
++   if (!dev->host_pipeline_cache_adds)
++      pthread_cond_signal(&dev->host_pipeline_cache_cond);
++   dev->host_pipeline_cache_adds += count;
++   pthread_mutex_unlock(&dev->host_pipeline_cache_mutex);
 +}
 +
 +/* HarmonyOS' shaders decorate some types with an ArrayStride of zero, which SPIR-V
@@ -908,7 +943,7 @@ diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
  vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCreateShaderModule *args)
  {
-@@ -41,13 +545,43 @@
+@@ -41,13 +500,43 @@
        return;
     }
  
@@ -953,25 +988,20 @@ diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
     vkr_shader_module_destroy_and_remove(dispatch->data, args);
  }
  
-@@ -69,7 +603,16 @@
+@@ -69,6 +558,12 @@
  vkr_dispatch_vkCreatePipelineCache(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkCreatePipelineCache *args)
  {
--   vkr_pipeline_cache_create_and_add(dispatch->data, args);
 +   struct vkr_device *dev = vkr_device_from_handle(args->device);
-+   struct vkr_pipeline_cache *cache =
-+      vkr_pipeline_cache_create_and_add(dispatch->data, args);
-+   if (cache && dev && dev->host_pipeline_cache.handle.pipeline_cache != VK_NULL_HANDLE) {
-+      mtx_lock(&dev->host_pipeline_cache_mutex);
-+      dev->proc_table.MergePipelineCaches(
-+         dev->base.handle.device, cache->base.handle.pipeline_cache, 1,
-+         &dev->host_pipeline_cache.handle.pipeline_cache);
-+      mtx_unlock(&dev->host_pipeline_cache_mutex);
++   if (dev->host_pipeline_cache.handle.pipeline_cache != VK_NULL_HANDLE) {
++      VkPipelineCacheCreateInfo *info = (VkPipelineCacheCreateInfo *)args->pCreateInfo;
++      info->initialDataSize = 0;
++      info->pInitialData = NULL;
 +   }
+    vkr_pipeline_cache_create_and_add(dispatch->data, args);
  }
  
- static void
-@@ -114,9 +657,51 @@
+@@ -114,9 +609,36 @@
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct object_array arr;
  
@@ -990,11 +1020,7 @@ diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
 +            dev, info, (VkPipelineShaderStageCreateInfo *)&info->pStages[j]);
 +   }
 +
-+   const bool has_host_cache =
-+      dev->host_pipeline_cache.handle.pipeline_cache != VK_NULL_HANDLE;
-+   const bool used_host_cache = has_host_cache && args->pipelineCache == VK_NULL_HANDLE;
-+   if (used_host_cache)
-+      args->pipelineCache = (VkPipelineCache)(uintptr_t)&dev->host_pipeline_cache;
++   args->pipelineCache = vkr_device_pipeline_cache_use(dev, args->pipelineCache);
 +
 +   const VkResult result = vkr_graphics_pipeline_create_array(ctx, args, &arr);
 +   for (uint32_t i = 0; marked && i < args->createInfoCount; i++) {
@@ -1008,58 +1034,30 @@ diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
 +   if (result < VK_SUCCESS)
        return;
  
-+   if (has_host_cache) {
-+      mtx_lock(&dev->host_pipeline_cache_mutex);
-+      if (!used_host_cache && args->pipelineCache != VK_NULL_HANDLE) {
-+         dev->proc_table.MergePipelineCaches(
-+            dev->base.handle.device, dev->host_pipeline_cache.handle.pipeline_cache, 1,
-+            &args->pipelineCache);
-+      }
-+      dev->host_pipeline_cache_dirty = true;
-+      dev->host_pipeline_cache_adds += args->createInfoCount;
-+      mtx_unlock(&dev->host_pipeline_cache_mutex);
-+      vkr_device_pipeline_cache_sync(dev, false);
-+   }
++   vkr_device_pipeline_cache_added(dev, args->createInfoCount);
 +
     vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
  }
  
-@@ -129,8 +714,30 @@
+@@ -129,8 +651,15 @@
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct object_array arr;
  
 +   for (uint32_t i = 0; i < args->createInfoCount; i++)
 +      vkr_shader_fix_stage(&args->pCreateInfos[i].stage);
 +
-+   const bool has_host_cache =
-+      dev->host_pipeline_cache.handle.pipeline_cache != VK_NULL_HANDLE;
-+   const bool used_host_cache = has_host_cache && args->pipelineCache == VK_NULL_HANDLE;
-+   if (used_host_cache)
-+      args->pipelineCache = (VkPipelineCache)(uintptr_t)&dev->host_pipeline_cache;
++   args->pipelineCache = vkr_device_pipeline_cache_use(dev, args->pipelineCache);
 +
     if (vkr_compute_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
        return;
 +
-+   if (has_host_cache) {
-+      mtx_lock(&dev->host_pipeline_cache_mutex);
-+      if (!used_host_cache && args->pipelineCache != VK_NULL_HANDLE) {
-+         dev->proc_table.MergePipelineCaches(
-+            dev->base.handle.device, dev->host_pipeline_cache.handle.pipeline_cache, 1,
-+            &args->pipelineCache);
-+      }
-+      dev->host_pipeline_cache_dirty = true;
-+      dev->host_pipeline_cache_adds += args->createInfoCount;
-+      mtx_unlock(&dev->host_pipeline_cache_mutex);
-+      vkr_device_pipeline_cache_sync(dev, false);
-+   }
++   vkr_device_pipeline_cache_added(dev, args->createInfoCount);
  
     vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
  }
 diff -ruN a/src/venus/vkr_pipeline.h b/src/venus/vkr_pipeline.h
 --- a/src/venus/vkr_pipeline.h
-
 +++ b/src/venus/vkr_pipeline.h
-
 @@ -7,11 +7,42 @@
  #define VKR_PIPELINE_H
  
@@ -1096,7 +1094,7 @@ diff -ruN a/src/venus/vkr_pipeline.h b/src/venus/vkr_pipeline.h
 +                          bool destroy_vk);
 +
 +void
-+vkr_device_pipeline_cache_init(struct vkr_device *dev);
++vkr_device_pipeline_cache_init(struct vkr_device *dev, const char *name);
 +
 +void
 +vkr_device_pipeline_cache_fini(struct vkr_device *dev, bool destroy_vk);
@@ -1105,9 +1103,7 @@ diff -ruN a/src/venus/vkr_pipeline.h b/src/venus/vkr_pipeline.h
     struct vkr_object base;
 diff -ruN a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
 --- a/src/venus/vkr_queue.c
-
 +++ b/src/venus/vkr_queue.c
-
 @@ -5,6 +5,11 @@
  
  #include "vkr_queue.h"
@@ -1132,9 +1128,7 @@ diff -ruN a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
     while (true) {
 diff -ruN a/src/venus/vkr_render_pass.c b/src/venus/vkr_render_pass.c
 --- a/src/venus/vkr_render_pass.c
-
 +++ b/src/venus/vkr_render_pass.c
-
 @@ -7,11 +7,30 @@
  
  #include "vkr_render_pass_gen.h"
@@ -1177,9 +1171,7 @@ diff -ruN a/src/venus/vkr_render_pass.c b/src/venus/vkr_render_pass.c
  }
 diff -ruN a/src/venus/vkr_render_pass.h b/src/venus/vkr_render_pass.h
 --- a/src/venus/vkr_render_pass.h
-
 +++ b/src/venus/vkr_render_pass.h
-
 @@ -8,8 +8,16 @@
  
  #include "vkr_common.h"
@@ -1199,9 +1191,7 @@ diff -ruN a/src/venus/vkr_render_pass.h b/src/venus/vkr_render_pass.h
  
 diff -ruN a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
 --- a/src/venus/vkr_renderer.c
-
 +++ b/src/venus/vkr_renderer.c
-
 @@ -226,7 +226,8 @@
     TRACE_FUNC();
  
@@ -1214,9 +1204,7 @@ diff -ruN a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
  
 diff -ruN a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
 --- a/src/venus/vkr_ring.c
-
 +++ b/src/venus/vkr_ring.c
-
 @@ -8,6 +8,10 @@
  #include <stdio.h>
  #include <sys/resource.h>

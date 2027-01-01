@@ -1,9 +1,9 @@
 """Macmony host for an external iDroidmony Linux guest.
 
 Use QEMU/HVF on Apple Silicon. The original Huawei partitions stay read-only.
-Only keyboard, touch, time, frame counters, pointer images and power signals cross
-the local control channel, and sound has a channel of its own. No host file
-sharing, forwarded ports or console commands.
+Only keyboard, touch, time, battery, frame counters, pointer images and power
+signals cross the local control channel, and sound has a channel of its own. No
+host file sharing, forwarded ports or console commands.
 """
 import base64
 import fcntl
@@ -212,6 +212,22 @@ def qemu_env(base):
     return env
 
 
+def mac_battery():
+    """The Mac's charge in percent and its state as the guest's kernel numbers it:
+    1 charging, 2 discharging, 3 plugged in without charging, 4 full. A Mac without
+    a battery counts as full."""
+    try:
+        text=subprocess.run(['/usr/bin/pmset','-g','batt'],capture_output=True,text=True,timeout=5).stdout
+    except (OSError,subprocess.SubprocessError):return 100,4
+    found=re.search(r'InternalBattery.*?(\d+)%;([^;]*)',text)
+    if not found:return 100,4
+    level=min(100,int(found[1]))
+    state=found[2].strip()
+    if state=='discharging':return level,2
+    if state in ('charging','finishing charge'):return level,1
+    return level,4 if state=='charged' else 3
+
+
 def command(base, runtime, work, memory, cores, online=False, bundled=None, gpu=None, *, kernel=None):
     width,height,dpi=display_for(base.name,gpu)
     if memory not in (3072,4096,6144,8192,12288,16384) or cores not in (2,4,6,8):
@@ -219,9 +235,10 @@ def command(base, runtime, work, memory, cores, online=False, bundled=None, gpu=
     zone=Path('/etc/localtime').resolve().as_posix().partition('/zoneinfo/')[2]
     if not zone or not all(ch.isalnum() or ch in '/_+.-' for ch in zone):
         zone='UTC'
+    level,charging=mac_battery()
     settings={'w':width,'h':height,'dpi':dpi,'hz':refresh_rate(gpu),'apps':'all','glass':0,
               'device.model':'HBN-AL10' if base.name=='phone' else 'HAD-W24',
-              'battery':100,'charging':4,'slow':1,'anim':0,'zone':zone}
+              'battery':level,'charging':charging,'slow':1,'anim':0,'zone':zone}
     qemu=[bundled,'-L',bundled.parent.parent/'share/qemu'] if bundled else ['qemu-system-aarch64']
     card=f'virtio-gpu-pci,xres={width},yres={height}'
     para=['persist.sys.arkui.vsyncdelay.enable=false',
@@ -316,6 +333,10 @@ def gesture(line,width,height):
         x,y=int(xs),int(ys)
         if 0<=x<=32767 and 0<=y<=32767:
             yield f'T 0 {x*(width-1)//32767} {y*(height-1)//32767}',0
+        return
+    if line.startswith('light '):
+        level=int(line[6:])
+        if 1<=level<=255:yield f'L {level}',0
         return
     if line.startswith('key '):
         _,code,state=line.split()
@@ -439,6 +460,7 @@ def session(base,runtime,assets,*,test_monitor=False):
                                         except queue.Full:pass
                         except (OSError,ValueError):return
                     started=threading.Event()
+                    greeted=threading.Event()
                     def events():
                         with channel.makefile('rb') as stream:
                             for raw in stream:
@@ -448,7 +470,7 @@ def session(base,runtime,assets,*,test_monitor=False):
                                     if path:print(f'@shape {number} {path}',flush=True)
                                     continue
                                 line=raw[:512].decode(errors='replace').strip()
-                                if line.startswith(('pointer ready','cursor ','state ','error ','apps ','again ','frames ','asleep ','reveal','hello ')):
+                                if line.startswith(('pointer ready','cursor ','state ','error ','apps ','again ','frames ','asleep ','light ','reveal','hello ')):
                                     print('@guest '+line,flush=True)
                                 if line=='state running':
                                     started.set()
@@ -456,7 +478,19 @@ def session(base,runtime,assets,*,test_monitor=False):
                                 if line.startswith('hello '):
                                     send('N '+str(int(time.time()*1000)))
                                     print('@controls ready',flush=True)
-                    for job in (events,run_delayed,inputs):threading.Thread(target=job,daemon=True).start()
+                                    greeted.set()
+                    def battery():
+                        told=None
+                        while not stopping.is_set():
+                            # The guest listens once it has said hello.
+                            if greeted.wait(1):
+                                now=mac_battery()
+                                if now!=told:
+                                    try:send('B %d %d'%now)
+                                    except OSError:return
+                                    told=now
+                                stopping.wait(5)
+                    for job in (events,run_delayed,inputs,battery):threading.Thread(target=job,daemon=True).start()
                     deadline=time.monotonic()+150
                     while vm.poll() is None and not stopping.wait(1):
                         if deadline and time.monotonic()>deadline and not started.is_set():

@@ -55,7 +55,35 @@ open build/Macmony.app
 
 浏览器的图形进程会反复崩溃重启，有两个原因。一是它的着色器把纹理命名为 `sampler`，SPIRV-Cross 保留了这个名字，与 Metal 的类型重名，编译失败后整个设备丢失。`metal_reads.cpp` 在转换前给这类名字换成大写开头。二是 iDroidmony 的 Vulkan 驱动交出画面时，信号量总是取自进程打开的第一个设备，而浏览器会打开两个。`vm/guest/front.c` 是放在它前面的一层驱动（`vulkan.mac.so`），为每个设备准备各自的信号量，其余调用原样转发。它编译后嵌入客体启动程序，由 `desktop.inc` 写入并登记到 ICD 列表。
 
+网页整页变白是第三个原因。客体的私有内存类型在 Mac 上没有宿主指针，MoltenVK 拒绝导入（`Imported memory must be host-visible`），之后绑定图片出错，整条命令环失效，图形进程退出。`virglrenderer.patch` 在导入共享内存时，如果客体选的类型不可导入，就改用第一个可导入的类型。
+
+### 滚动卡顿的原因
+
+华为的显示驱动把锁和元数据表放在每张图片的末尾，按偏移映射。iDroidmony 的内核补丁允许部分映射，却忽略偏移，总是从第一个字节映射，于是合成器把第一个像素当成锁，每次查询最多调用十万次 `sched_yield`，滚动时占满一个 CPU，屏幕只有约 69 fps，第一个像素还会被清零。`vm/guest/tune-kernel.sh` 让 `virtgpu_vram.c` 按请求的偏移映射。
+
+触控板滑动由 `vm/guest/pointer.py` 换成虚拟触控板上的两根手指。手指位置不再限制在触控板范围内，否则一次长滑动会在边缘停住，松手后也没有惯性。单帧位移过大时会被 libinput 丢弃，多出的部分留到下一帧。
+
+### 着色器管线缓存
+
+每个客体程序有自己的缓存文件（`vk_pipeline_cache.bin.<程序名>`，最大 32 MB），由低优先级线程读取和保存，不占用绘图线程。以前所有程序共用一个文件，Metal 自己的缓存为空时，读取 19 MB 要 38 秒，期间桌面不动。旧的 `vk_pipeline_cache.bin` 不再使用，可以删除。
+
+### 电量
+
+worker 用 `pmset -g batt` 读取 Mac 的电量和充电状态，启动时写入 `drmy.battery` 和 `drmy.charging`，之后每 5 秒检查一次，变化时发送 `B 电量 状态`。没有电池的 Mac 显示为 100%、已充满。
+
+### 屏幕亮度
+
+鸿蒙的亮度滑块和 Mac 的屏幕亮度双向同步。显示驱动收到 `SetDisplayBacklight` 后经 `D_LIGHT` 通知 `screen.cc`，worker 输出 `@guest light 1-255`，App 用 DisplayServices（亮度键背后的私有接口）调整 Mac。反方向由 App 发送 `light N`，客体内的 `macmony_light`（`light.c`）调用鸿蒙自己的 `libdisplaymgr`。滑块位置 p 与数值的关系是 255 × p^1.78，所以两边滑块位置一致。
+
+启动时以 Mac 的亮度为准。Macmony 不在前台、鸿蒙息屏或外接显示器不支持调光时不改动 Mac 的亮度。逻辑在 `App/Brightness.swift`。
+
+### 颜色
+
+鸿蒙输出的是面板原始数值，不带颜色配置。`MetalScreenView` 把画面标记为当前显示器的颜色配置（系统设置中选择的那个），换屏幕或更换配置时更新。以前固定标记为 sRGB，在 P3 屏幕上显得发灰。
+
 ### 声音和麦克风
+
+华为对扬声器的声音做了针对笔记本喇叭的校正（histen）。在 Mac 上它让 2 kHz 以上低 17 到 20 dB，削弱低音，并把左右声道混在一起。`desktop.inc` 的 `macmony_sound()` 让扬声器不经过这一步，通话仍保留降噪。
 
 声音走单独的 virtio 串口 `moe.n4tsu.droidmony.snd`，worker 以 `@sound 路径` 告诉应用。每段数据以五个 32 位小端整数开头：`MPCM`、流编号、采样率、`声道数 | 格式<<8`、字节数，之后是采样。格式 1 至 4 为 s16、f32、s24、s32。
 

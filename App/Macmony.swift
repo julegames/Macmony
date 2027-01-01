@@ -149,6 +149,7 @@ final class Session: ObservableObject {
     // HarmonyOS's own images for its pointer, by shape.
     private(set) var guestCursors:[Int:NSCursor]=[:]
     private var sound:GuestSound?
+    private var brightness:Brightness?
     private var sharedDisplay:SharedDisplay?
     private var activityToken:NSObjectProtocol?
     lazy var inputChannel:InputChannel = InputChannel { [weak self] command in
@@ -230,10 +231,10 @@ final class Session: ObservableObject {
     private var firstSetup=false
     private var retryAfterShutdown=false
     private var retryUsed=false
-    func send(_ command:String) {
+    func send(_ command:String,byUser:Bool=true) {
         let pipe: Pipe? = pipeState.withLock { s in s.active ? s.pipe : nil }
         guard let pipe else { return }
-        inputSent = true
+        if byUser { inputSent = true }
         let payload = Data((command + "\n").utf8)
         pipeQueue.async { [weak self] in
             do { try pipe.fileHandleForWriting.write(contentsOf: payload) }
@@ -634,8 +635,14 @@ final class Session: ObservableObject {
                                 if phase=="pointer ready" {self.mouseAvailable=true}
                                 if phase=="state preparing" {self.status=L("正在挂载华为固件…")}
                                 if phase=="state starting" {self.status=L("正在启动 HarmonyOS…")}
+                                if phase.hasPrefix("light "), let level=Int(phase.dropFirst(6)) {self.brightness?.changed(level)}
+                                if phase.hasPrefix("asleep ") {self.brightness?.sleeping(phase=="asleep 1")}
                                 if phase=="state running" {
                                     self.desktopReady=true
+                                    self.brightness?.close()
+                                    self.brightness=self.pc ? Brightness { [weak self] level in
+                                        self?.send("light \(level)",byUser:false)
+                                    } : nil
                                     self.status="HarmonyOS · "+self.model
                                     // A fresh PC installation can leave the display black after
                                     // bootanimation exits. Retry only an untouched first boot.
@@ -710,6 +717,8 @@ final class Session: ObservableObject {
                 self.guestKeys=false
                 self.displaying=false
                 self.screen=nil
+                self.brightness?.close()
+                self.brightness=nil
                 self.sound?.close()
                 self.sound=nil
                 self.show(nil,nil)

@@ -9,6 +9,8 @@
 # - CONFIG_IKCONFIG=y + CONFIG_IKCONFIG_PROC=y (/proc/config.gz verification)
 # - Guard mm_cpumask()/smp_mb()/loaded_mm in check_and_switch_context() with
 #   if (!tlb_keeps) to eliminate cross-vCPU atomic bounce on every context switch.
+# - virtgpu_vram.c: mmap of a VirtIO GPU blob honours its offset (the display driver's
+#   metadata table lies behind the picture).
 # - Preserves CONFIG_ARM64_4K_PAGES=y, CONFIG_PREEMPT=y, CONFIG_NO_HZ_IDLE=y,
 #   CONFIG_COMPACTION=n, CONFIG_MIGRATION=n, slow.c, and VirtIO GPU 16K blob patch.
 #
@@ -171,6 +173,26 @@ replace_once(
     '\t\tthis_cpu_write(loaded_mm, mm);\n'
     '\t}\n',
     'context.c exit tlb_keeps guard',
+)
+
+# 3. Map a picture buffer from the offset that was asked for, not always from its first byte.
+# The display driver keeps a lock and a metadata table behind the picture. Without this it
+# found the first pixels there instead: the compositor then waited for a "lock" that was a
+# pixel (100,000 sched_yield calls per lookup, a whole CPU while scrolling) and blanked it.
+replace_once(
+    'drivers/gpu/drm/virtio/virtgpu_vram.c',
+    '\tif (vm_size > vram->vram_node.size)\n'
+    '\t\treturn -EINVAL;\n',
+    '\tif (vma->vm_pgoff > vram->vram_node.size >> PAGE_SHIFT ||\n'
+    '\t    vm_size > vram->vram_node.size - (vma->vm_pgoff << PAGE_SHIFT))\n'
+    '\t\treturn -EINVAL;\n',
+    'virtgpu_vram.c offset check',
+)
+replace_once(
+    'drivers/gpu/drm/virtio/virtgpu_vram.c',
+    '\t\t\t\t vram->vram_node.start >> PAGE_SHIFT,\n',
+    '\t\t\t\t (vram->vram_node.start >> PAGE_SHIFT) + vma->vm_pgoff,\n',
+    'virtgpu_vram.c offset',
 )
 PY
 

@@ -486,12 +486,18 @@ static void tp_scroll_locked(int32_t dx256, int32_t dy256, uint32_t flags) {
         tp_begin_fingers_locked(2,xs,ys,1);
         return;
     }
-    double step_x=std::clamp((double)dx256*TP_GAIN+tp_pend_x,-400.0,400.0);
-    double step_y=std::clamp((double)dy256*TP_GAIN+tp_pend_y,-400.0,400.0);
-    tp_pend_x=0.0; tp_pend_y=0.0;
+    // libinput throws away a jump, so what is too much for one frame waits for the next.
+    tp_pend_x+=(double)dx256*TP_GAIN;
+    tp_pend_y+=(double)dy256*TP_GAIN;
+    const double step_x=std::clamp(tp_pend_x,-400.0,400.0);
+    const double step_y=std::clamp(tp_pend_y,-400.0,400.0);
+    tp_pend_x-=step_x; tp_pend_y-=step_y;
     if(step_x==0.0 && step_y==0.0) return;
-    tp_cx=std::clamp(tp_cx+step_x,420.0,5980.0);
-    tp_cy=std::clamp(tp_cy+step_y,200.0,3800.0);
+    // The fingers may leave the pad. Only their movement counts, and one long swipe on
+    // the Mac is longer than this pad: stopping at its edge would stop the page under
+    // the user's fingers and leave no speed to fling it with.
+    tp_cx+=step_x;
+    tp_cy+=step_y;
     int cx=(int)std::lround(tp_cx), cy=(int)std::lround(tp_cy);
     int xs[4]={cx-320,cx+320,0,0};
     int ys[4]={cy,cy,0,0};

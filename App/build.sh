@@ -4,7 +4,7 @@ out=$(mktemp -d build/package.XXXXXX)
 app="$out/Macmony.app"
 res="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$res" build/art
-swiftc -O -target arm64-apple-macos13.0 -framework Metal -framework QuartzCore App/Macmony.swift App/Keys.swift App/InputChannel.swift App/PhoneLayout.swift App/PhoneDisplay.swift App/Screen.swift App/FullScreen.swift App/Sound.swift App/Controls.swift -o "$app/Contents/MacOS/Macmony"
+swiftc -O -target arm64-apple-macos13.0 -framework Metal -framework QuartzCore App/Macmony.swift App/Keys.swift App/InputChannel.swift App/PhoneLayout.swift App/PhoneDisplay.swift App/Screen.swift App/FullScreen.swift App/Sound.swift App/Brightness.swift App/Controls.swift -o "$app/Contents/MacOS/Macmony"
 if xcrun actool App/Macmony.icon --compile build/art --platform macosx --minimum-deployment-target 13.0 --app-icon Macmony --output-partial-info-plist build/art.plist --target-device mac --output-format human-readable-text && test -f build/art/Assets.car; then
     cp build/art/Assets.car build/art/Macmony.icns "$res/"
 else

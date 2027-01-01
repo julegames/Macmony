@@ -257,6 +257,8 @@ class HuaweiGuestTests(unittest.TestCase):
                 pass
         self.assertEqual(list(gesture('point 32767 0',1440,960)),[('T 0 1439 0',0)])
         self.assertEqual(list(gesture('key 30 1',1440,960)),[('K 30 1',0)])
+        self.assertEqual(list(gesture('light 128',1440,960)),[('L 128',0)])
+        for bad in ('light 0','light 256','light -3'):self.assertEqual(list(gesture(bad,1440,960)),[])
 
     def test_pointer_images(self):
         import base64,tempfile
@@ -414,6 +416,25 @@ class GPUTests(unittest.TestCase):
                 self.assertEqual(refresh_rate('16,16,16,16,16'),rate)
                 self.assertEqual(refresh_rate(None),60)
 
+    def test_battery(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import harmony_guest
+        row=" -InternalBattery-0 (id=1234567)\t%s present: true\n"
+        cases={
+            "Now drawing from 'Battery Power'\n"+row%'63%; discharging; 4:10 remaining':(63,2),
+            "Now drawing from 'AC Power'\n"+row%'27%; charging; 1:32 remaining':(27,1),
+            "Now drawing from 'AC Power'\n"+row%'98%; finishing charge; 0:10 remaining':(98,1),
+            "Now drawing from 'AC Power'\n"+row%'80%; AC attached; not charging':(80,3),
+            "Now drawing from 'AC Power'\n"+row%'100%; charged; 0:00 remaining':(100,4),
+            "Now drawing from 'AC Power'\n":(100,4),
+        }
+        for text,want in cases.items():
+            with patch.object(harmony_guest.subprocess,'run',return_value=SimpleNamespace(stdout=text)):
+                self.assertEqual(harmony_guest.mac_battery(),want)
+        with patch.object(harmony_guest.subprocess,'run',side_effect=OSError):
+            self.assertEqual(harmony_guest.mac_battery(),(100,4))
+
     def test_command(self):
         import os,tempfile
         from pathlib import Path
@@ -428,7 +449,9 @@ class GPUTests(unittest.TestCase):
                 args=[str(a) for a in command(base,base,base,4096,2,False,*how)]
                 return args,args[args.index('-append')+1].split()
             def has(args,start):return any(a.startswith(start) for a in args)
-            args,kernel=boot()
+            with patch('harmony_guest.mac_battery',return_value=(42,2)):args,kernel=boot()
+            self.assertIn('drmy.battery=42',kernel)
+            self.assertIn('drmy.charging=2',kernel)
             self.assertEqual(args[0],'qemu-system-aarch64')
             self.assertTrue(has(args,'virtio-gpu-pci,'))
             self.assertFalse(has(args,'shm-display'))

@@ -4,6 +4,7 @@
 #include <cmath>
 #include "front.inc"
 #include "composer.inc"
+#include "light.inc"
 
 static int macmony_pc_w = 720, macmony_pc_h = 1560, macmony_pc_dpi = 160;
 
@@ -104,11 +105,31 @@ static void macmony_graphics() {
     });
 }
 
+// Huawei corrects all sound for the laptop's own speakers ("histen"). On the Mac that
+// took 17 to 20 dB off everything above 2 kHz, cut the bass and mixed left into right.
+// The Mac corrects its speakers itself, so the speaker gets the plain sound, the way
+// HarmonyOS treats a wired headset in games. Calls keep their noise reduction.
+static void macmony_sound() {
+    const std::string path="sys_prod/etc/audio/audio_effect_config.xml";
+    // iDroidmony has changed this file already, amend() would start from Huawei's.
+    std::string s=read_file(gen(path));
+    if(s.empty())s=read_file("/fw/"+path);
+    if(s.empty())return;
+    const std::string port="<devicePort type=\"DEVICE_TYPE_SPEAKER\" effectChain=\"EFFECTCHAIN_";
+    std::string plain=replace_all(s,port+"SPK_MUSIC\"/>","");
+    plain=replace_all(plain,port+"SPK_HISTEN\"/>","");
+    plain=replace_all(plain,port+"VOIP_DOWN_HANDFREE\"/>",port+"VOIP_DOWN_HEADPHONE\"/>");
+    if(plain==s)say("Macmony PC: no speaker correction to remove");
+    else if(!write_file(gen(path),plain,0644))say("%s: %s",path.c_str(),strerror(errno));
+}
+
 static void macmony_pc_drivers() {
     using std::string;
     macmony_wallpapers();
     macmony_pointer();
     macmony_graphics();
+    macmony_sound();
+    write_file(gen("system/bin/macmony_light"),string((const char*)macmony_light,macmony_light_len),0755);
     // Replace the HDI display composer VDI so multi-layer/translucent frames
     // composite on the host GPU via Venus (instead of guest CPU blending) and
     // vertical dirty regions reach screen.cc.

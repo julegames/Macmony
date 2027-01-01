@@ -13,7 +13,8 @@ cp "$(dirname "$0")/desktop.inc" "$out/desktop.inc"
 git -C "$checkout" archive "$revision" ios/guest protocol drivers/display/composer.cc drivers/link.h drivers/ohos.h LICENSE | tar -xf - -C "$work"
 cp "$out/desktop.inc" "$work/ios/guest/desktop.inc"
 cp "$(dirname "$0")/pointer.py" "$work/pointer.py"
-cp "$(dirname "$0")/screen.py" "$(dirname "$0")/sound.py" "$(dirname "$0")/front.c" "$work/"
+cp "$(dirname "$0")/screen.py" "$(dirname "$0")/sound.py" "$(dirname "$0")/front.c" \
+    "$(dirname "$0")/light.py" "$(dirname "$0")/light.c" "$work/"
 cd "$work"
 # Keep upstream's oobe_page.json, which removes Huawei's activation-lock and
 # recovery-key pages from the first-boot guide (the same four keys as Droidmony).
@@ -106,6 +107,7 @@ PY
 python3 pointer.py
 python3 screen.py
 python3 sound.py
+python3 light.py
 gccdir=$(find "$root/usr/lib/gcc/aarch64-alpine-linux-musl" -mindepth 1 -maxdepth 1 -type d | head -1)
 # The Vulkan and display composer drivers run inside HarmonyOS's programs, with
 # their C library. Only library SONAMEs and imported symbol names are needed.
@@ -140,6 +142,17 @@ $elf -Wl,-Bsymbolic -Wl,-z,max-page-size=16384 -Wl,-soname,libdisplay_composer_v
 llvm-strip composer_vdi_so
 xxd -i composer_vdi_so > ios/guest/composer.inc
 
+for sym in dlopen dlsym atoi calloc __libc_start_main; do
+    printf '.globl %s\n.type %s,%%function\n%s: ret\n' "$sym" "$sym" "$sym"
+done > libprogram.s
+$elf -Wl,-soname,libc.so libprogram.s -o libprogram.so
+clang --target=aarch64-linux-musl -fuse-ld=lld -nostdlib -O2 -Wall -fPIE -pie -fno-stack-protector \
+    -mno-outline-atomics -march=armv8-a -isystem "$root/usr/include" \
+    -Wl,-dynamic-linker,/lib/ld-musl-aarch64.so.1 -Wl,-z,max-page-size=16384 \
+    "$root/usr/lib/Scrt1.o" "$root/usr/lib/crti.o" light.c libprogram.so "$root/usr/lib/crtn.o" -o macmony_light
+llvm-strip macmony_light
+xxd -i macmony_light > ios/guest/light.inc
+
 clang++ --target=aarch64-alpine-linux-musl --sysroot="$root" --gcc-install-dir="$gccdir" \
     -stdlib=libstdc++ -static -std=c++20 -O2 -march=armv8-a -fno-exceptions \
     -ffunction-sections -Wl,--gc-sections --ld-path="$(command -v ld.lld)" \
@@ -147,4 +160,4 @@ clang++ --target=aarch64-alpine-linux-musl --sysroot="$root" --gcc-install-dir="
 llvm-strip "$out/host"
 printf '%s\n' "$revision" > "$out/source-revision"
 cp LICENSE "$out/guest-license"
-tar -czf "$out/guest-source.tar.gz" LICENSE protocol drivers/display/composer.cc drivers/link.h drivers/ohos.h ios/guest/*.cc ios/guest/*.h ios/guest/*.inc front.c
+tar -czf "$out/guest-source.tar.gz" LICENSE protocol drivers/display/composer.cc drivers/link.h drivers/ohos.h ios/guest/*.cc ios/guest/*.h ios/guest/*.inc front.c light.c

@@ -1,8 +1,6 @@
 diff -ruN a/accel/hvf/hvf-accel-ops.c b/accel/hvf/hvf-accel-ops.c
 --- a/accel/hvf/hvf-accel-ops.c
-
 +++ b/accel/hvf/hvf-accel-ops.c
-
 @@ -48,6 +48,10 @@
   */
  
@@ -27,9 +25,7 @@ diff -ruN a/accel/hvf/hvf-accel-ops.c b/accel/hvf/hvf-accel-ops.c
  
 diff -ruN a/hw/display/meson.build b/hw/display/meson.build
 --- a/hw/display/meson.build
-
 +++ b/hw/display/meson.build
-
 @@ -78,6 +78,8 @@
      virtio_gpu_ss.add(files('virtio-gpu-udmabuf-stubs.c'))
    endif
@@ -50,9 +46,7 @@ diff -ruN a/hw/display/meson.build b/hw/display/meson.build
    if virgl.found() and opengl.found()
 diff -ruN a/hw/display/virtio-gpu-pci-venus.c b/hw/display/virtio-gpu-pci-venus.c
 --- a/hw/display/virtio-gpu-pci-venus.c
-
 +++ b/hw/display/virtio-gpu-pci-venus.c
-
 @@ -0,0 +1,45 @@
 +/*
 + * PCI version of virtio-gpu with Vulkan, for hosts without OpenGL
@@ -101,10 +95,8 @@ diff -ruN a/hw/display/virtio-gpu-pci-venus.c b/hw/display/virtio-gpu-pci-venus.
 +DEFINE_TYPES(virtio_gpu_venus_pci_types)
 diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 --- a/hw/display/virtio-gpu-venus.c
-
 +++ b/hw/display/virtio-gpu-venus.c
-
-@@ -0,0 +1,926 @@
+@@ -0,0 +1,928 @@
 +/*
 + * virtio-gpu with Vulkan for the guest, for hosts without OpenGL
 + *
@@ -282,12 +274,14 @@ diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 +    VIRTIO_GPU_FILL_CMD(cr);
 +    virtio_gpu_bswap_32(&cr, sizeof(cr));
 +
-+    /* Guests also attach their 2D resources, which Vulkan never sees. */
-+    if (!venus_find_blob(v, cr.resource_id)) {
-+        return;
-+    }
-+    if (!venus_has_context(v, cmd->cmd_hdr.ctx_id)) {
-+        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID;
++    /*
++     * Guests also attach their 2D resources, which Vulkan never sees. And Linux
++     * attaches whatever a process opens, also for one that only puts pictures on
++     * the screen and never asked for a context. An error would end up on the
++     * serial console, which stalls the guest for every surface.
++     */
++    if (!venus_find_blob(v, cr.resource_id) ||
++        !venus_has_context(v, cmd->cmd_hdr.ctx_id)) {
 +        return;
 +    }
 +    if (cmd->cmd_hdr.type == VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE) {
@@ -1033,9 +1027,7 @@ diff -ruN a/hw/display/virtio-gpu-venus.c b/hw/display/virtio-gpu-venus.c
 +DEFINE_TYPES(venus_types)
 diff -ruN a/include/hw/virtio/virtio-gpu-venus.h b/include/hw/virtio/virtio-gpu-venus.h
 --- a/include/hw/virtio/virtio-gpu-venus.h
-
 +++ b/include/hw/virtio/virtio-gpu-venus.h
-
 @@ -0,0 +1,37 @@
 +/*
 + * virtio-gpu with Vulkan for the guest, for hosts without OpenGL
@@ -1076,9 +1068,7 @@ diff -ruN a/include/hw/virtio/virtio-gpu-venus.h b/include/hw/virtio/virtio-gpu-
 +#endif
 diff -ruN a/include/ui/shm-display.h b/include/ui/shm-display.h
 --- a/include/ui/shm-display.h
-
 +++ b/include/ui/shm-display.h
-
 @@ -0,0 +1,39 @@
 +/*
 + * Shared-memory display bridge for zero-copy HOST3D blob scanout
@@ -1121,9 +1111,7 @@ diff -ruN a/include/ui/shm-display.h b/include/ui/shm-display.h
 +#endif
 diff -ruN a/iothread.c b/iothread.c
 --- a/iothread.c
-
 +++ b/iothread.c
-
 @@ -25,10 +25,18 @@
  #include "qemu/error-report.h"
  #include "qemu/rcu.h"
@@ -1145,9 +1133,7 @@ diff -ruN a/iothread.c b/iothread.c
      /*
 diff -ruN a/ui/meson.build b/ui/meson.build
 --- a/ui/meson.build
-
 +++ b/ui/meson.build
-
 @@ -200,3 +200,7 @@
  endif
  
@@ -1158,9 +1144,7 @@ diff -ruN a/ui/meson.build b/ui/meson.build
 +endif
 diff -ruN a/ui/shm-display.c b/ui/shm-display.c
 --- a/ui/shm-display.c
-
 +++ b/ui/shm-display.c
-
 @@ -0,0 +1,894 @@
 +/*
 + * A display for a program on the same machine, through shared memory

@@ -958,6 +958,7 @@ open class MetalScreenView: NSView {
     private nonisolated let renderer: MetalRenderer
     private weak var attachedFeed: ScreenFeed?
     private var screenObserver: NSObjectProtocol?
+    private var profileObserver: NSObjectProtocol?
 
     public nonisolated var onVsyncPhase: ((UInt64, UInt64) -> Void)? {
         get { renderer.onVsyncPhase }
@@ -988,7 +989,7 @@ open class MetalScreenView: NSView {
         let res = MetalPresenterResources.shared
         metalLayer.device = res.device
         metalLayer.pixelFormat = .bgra8Unorm
-        metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        updateColors()
         metalLayer.isOpaque = true
         metalLayer.framebufferOnly = true
         metalLayer.presentsWithTransaction = false
@@ -1032,11 +1033,23 @@ open class MetalScreenView: NSView {
             NotificationCenter.default.removeObserver(screenObserver)
             self.screenObserver = nil
         }
+        if let profileObserver {
+            NotificationCenter.default.removeObserver(profileObserver)
+            self.profileObserver = nil
+        }
         guard let window else {
             renderer.stopDisplayLink()
             return
         }
         updateDrawableMetrics()
+        updateColors()
+        profileObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeScreenProfileNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateColors()
+        }
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeScreenNotification,
             object: window,
@@ -1064,8 +1077,20 @@ open class MetalScreenView: NSView {
         updateDrawableMetrics()
     }
 
+    /// HarmonyOS draws for the full range of its panel and knows nothing of color
+    /// profiles. So its panel is the Mac's display, with the profile chosen in System
+    /// Settings. As sRGB the picture used only part of a P3 display and looked pale.
+    private func updateColors() {
+        let space = (window?.screen ?? NSScreen.main)?.colorSpace?.cgColorSpace
+            ?? CGColorSpace(name: CGColorSpace.sRGB)
+        if metalLayer.colorspace != space {
+            metalLayer.colorspace = space
+        }
+    }
+
     private func handleScreenChange() {
         updateDrawableMetrics()
+        updateColors()
         if attachedFeed != nil && window != nil {
             startDisplayLink()
         }
