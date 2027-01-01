@@ -21,7 +21,7 @@ python3 vm/guest/deps.py
 mkdir -p "$res/guest"
 cp build/guest/host build/guest/source-revision build/guest/guest-source.tar.gz build/guest/guest-license "$res/guest/"
 for f in msh kernel; do [ -f "build/guest/$f" ] && cp "build/guest/$f" "$res/guest/"; done
-cp vm/guest/pointer.py vm/guest/screen.py vm/guest/sound.py vm/guest/front.c vm/guest/build-host.sh vm/guest/deps.py vm/guest/desktop.inc "$res/guest/"
+cp vm/guest/pointer.py vm/guest/screen.py vm/guest/sound.py vm/guest/light.py vm/guest/light.c vm/guest/front.c vm/guest/build-host.sh vm/guest/deps.py vm/guest/desktop.inc "$res/guest/"
 cp build/stage build/dispatch build/libmacmony.so build/scanout.bin build/ref/unicorn/msh "$res/"
 
 ditto build/bin/worker "$res/worker"
